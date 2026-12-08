@@ -27,16 +27,11 @@ class OverlayControlActivity : AppCompatActivity() {
         TENNIS("Tennis", "tennis", "6-4 3-5")
     }
 
-    data class MatchOption(
-        val key: String,
-        val title: String,
-        val scorePreview: String
-    )
+    data class MatchOption(val key: String, val title: String, val scorePreview: String)
 
     private var selectedSport = TrackedSport.FOOTBALL
     private var selectedMatch: MatchOption? = null
     private val matchList = mutableListOf<MatchOption>()
-
     private val scores = mutableMapOf(
         TrackedSport.CRICKET to TrackedSport.CRICKET.sampleScore,
         TrackedSport.FOOTBALL to TrackedSport.FOOTBALL.sampleScore,
@@ -46,11 +41,8 @@ class OverlayControlActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var matchListContainer: LinearLayout
     private lateinit var sportButtons: Map<TrackedSport, TextView>
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val httpClient = OkHttpClient.Builder()
-        .callTimeout(10, TimeUnit.SECONDS)
-        .build()
+    private val httpClient = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,38 +55,30 @@ class OverlayControlActivity : AppCompatActivity() {
         super.onResume()
         refreshUi()
     }
-
-    private fun buildScreen(): View {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F14"))
-        }
-
+        private fun buildScreen(): View {
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B0F14")) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 64, 48, 64)
         }
         scroll.addView(root)
 
-        val title = TextView(this).apply {
+        root.addView(TextView(this).apply {
             text = "Live Score Status"
             textSize = 22f
             setTextColor(Color.WHITE)
-        }
-        root.addView(title)
-
-        val subtitle = TextView(this).apply {
+        })
+        root.addView(TextView(this).apply {
             text = "Pick sport & match for discreet bottom-right score"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 8, 0, 24)
-        }
-        root.addView(subtitle)
+        })
 
         val sportRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, 20)
         }
-
         val btnMap = mutableMapOf<TrackedSport, TextView>()
         for (sport in TrackedSport.entries) {
             val btn = TextView(this).apply {
@@ -109,19 +93,13 @@ class OverlayControlActivity : AppCompatActivity() {
                     sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
                 }
             }
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 12
-            }
-            sportRow.addView(btn, lp)
+            sportRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
             btnMap[sport] = btn
         }
         sportButtons = btnMap
         root.addView(sportRow)
 
-        val loadMatchesBtn = makeActionButton("Load Matches List") {
-            loadMatchesForSelectedSport()
-        }
-        root.addView(loadMatchesBtn)
+        root.addView(makeActionButton("Load Matches List") { loadMatchesForSelectedSport() })
 
         statusText = TextView(this).apply {
             textSize = 14f
@@ -130,13 +108,12 @@ class OverlayControlActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
-        val listHeading = TextView(this).apply {
+        root.addView(TextView(this).apply {
             text = "Tap a match below to select:"
             textSize = 14f
             setTextColor(Color.parseColor("#A7F3D0"))
             setPadding(0, 0, 0, 12)
-        }
-        root.addView(listHeading)
+        })
 
         matchListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -144,49 +121,33 @@ class OverlayControlActivity : AppCompatActivity() {
         }
         root.addView(matchListContainer)
 
-        val permBtn = makeActionButton("Allow Overlay Permission") {
+        root.addView(makeActionButton("Allow Overlay Permission") {
             if (!Settings.canDrawOverlays(this)) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             }
             refreshUi()
-        }
-        root.addView(permBtn)
-
-        val startBtn = makeActionButton("Start Corner Overlay") {
+        })
+        root.addView(makeActionButton("Start Corner Overlay") {
             if (!Settings.canDrawOverlays(this)) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             } else {
                 sendOverlayIntent(CornerScoreOverlayService.ACTION_START)
             }
             refreshUi()
-        }
-        root.addView(startBtn)
-
-        val stopBtn = makeActionButton("Stop Overlay") {
+        })
+        root.addView(makeActionButton("Stop Overlay") {
             sendOverlayIntent(CornerScoreOverlayService.ACTION_STOP)
             refreshUi()
-        }
-        root.addView(stopBtn)
-
+        })
         return scroll
-    }
-
-    private fun loadMatchesForSelectedSport() {
+        }
+            private fun loadMatchesForSelectedSport() {
         val sportAtRequest = selectedSport
         statusText.text = "Sport: ${sportAtRequest.label} | Loading matches..."
-
         Thread {
             val url = "https://sportscore.com/api/widget/matches/?sport=${sportAtRequest.slug}&limit=20"
             val parsed = try {
-                val req = Request.Builder().url(url).build()
+                val req = Request.Builder().url(url).header("Accept", "application/json").build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) emptyList()
                     else parseMatches(resp.body?.string().orEmpty(), sportAtRequest.sampleScore)
@@ -194,7 +155,6 @@ class OverlayControlActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 emptyList()
             }
-
             mainHandler.post {
                 if (selectedSport != sportAtRequest) return@post
                 matchList.clear()
@@ -206,38 +166,49 @@ class OverlayControlActivity : AppCompatActivity() {
     }
 
     private fun looksLikeTimestamp(value: String): Boolean {
-        return (value.contains("T") && value.contains(":")) ||
-            value.startsWith("202") ||
-            value.contains("+00:00")
+        return (value.contains("T") && value.contains(":")) || value.startsWith("202") || value.contains("+00:00")
+    }
+
+    private fun findMatchArray(root: JSONObject): JSONArray? {
+        for (key in listOf("matches", "data", "events", "results", "items")) {
+            val arr = root.optJSONArray(key)
+            if (arr != null && arr.length() > 0) return arr
+        }
+        val names = root.names() ?: return null
+        for (i in 0 until names.length()) {
+            val arr = root.optJSONArray(names.optString(i))
+            if (arr != null && arr.length() > 0) return arr
+        }
+        return null
+    }
+
+    private fun extractTeamName(obj: JSONObject, objKey: String, strKey: String): String {
+        val subObj = obj.optJSONObject(objKey)
+        if (subObj != null) {
+            val n = subObj.optString("name", "").ifBlank { subObj.optString("short_name", "") }.ifBlank { subObj.optString("title", "") }.trim()
+            if (n.isNotEmpty() && n != "null") return n
+        }
+        val direct = obj.optString(strKey, "").trim()
+        return if (direct.isNotEmpty() && direct != "null") direct else ""
     }
 
     private fun parseMatches(rawJson: String, fallbackScore: String): List<MatchOption> {
         if (rawJson.isBlank()) return emptyList()
-        val root = JSONObject(rawJson)
-        val arr: JSONArray = root.optJSONArray("matches")
-            ?: root.optJSONArray("data")
-            ?: return emptyList()
+        val trimmed = rawJson.trim()
+        val arr: JSONArray = if (trimmed.startsWith("[")) JSONArray(trimmed)
+        else findMatchArray(JSONObject(trimmed)) ?: return emptyList()
 
         val out = mutableListOf<MatchOption>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val home = obj.optJSONObject("home_team")?.optString("name", "")
-                ?.ifBlank { obj.optString("home", "") }
-                .orEmpty()
-            val away = obj.optJSONObject("away_team")?.optString("name", "")
-                ?.ifBlank { obj.optString("away", "") }
-                .orEmpty()
-            val title = listOf(home.trim(), away.trim())
-                .filter { it.isNotEmpty() && it != "null" }
-                .joinToString(" vs ")
-                .ifBlank { obj.optString("name", "").trim() }
-
+            val home = extractTeamName(obj, "home_team", "home").ifEmpty { extractTeamName(obj, "team1", "team_1") }
+            val away = extractTeamName(obj, "away_team", "away").ifEmpty { extractTeamName(obj, "team2", "team_2") }
+            val title = listOf(home, away).filter { it.isNotEmpty() }.joinToString(" vs ")
+                .ifBlank { obj.optString("name", "").ifBlank { obj.optString("title", "") }.trim() }
             if (title.isBlank()) continue
 
             val scoreObj = obj.optJSONObject("score")
-            val directScore = obj.optString("score", "")
-                .ifBlank { obj.optString("result", "") }
-                .trim()
+            val directScore = obj.optString("score", "").ifBlank { obj.optString("result", "") }.trim()
             val scoreText = when {
                 directScore.isNotEmpty() && directScore != "null" && !looksLikeTimestamp(directScore) -> directScore
                 scoreObj != null -> {
@@ -247,42 +218,36 @@ class OverlayControlActivity : AppCompatActivity() {
                 }
                 else -> fallbackScore
             }
-
             val idVal = obj.opt("id")?.toString()?.trim().orEmpty()
             val key = if (idVal.isNotEmpty() && idVal != "null") idVal else title
             out.add(MatchOption(key = key, title = title, scorePreview = scoreText))
         }
         return out
     }
-
-    private fun renderMatchList() {
+        private fun renderMatchList() {
         matchListContainer.removeAllViews()
         if (matchList.isEmpty()) {
-            val emptyTv = TextView(this).apply {
+            matchListContainer.addView(TextView(this).apply {
                 text = "No matches returned right now. Tap 'Load Matches List' to retry."
                 textSize = 13f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(0, 6, 0, 12)
-            }
-            matchListContainer.addView(emptyTv)
+            })
             return
         }
 
         for (match in matchList) {
             val isPicked = selectedMatch?.key == match.key
-            val row = TextView(this).apply {
+            matchListContainer.addView(TextView(this).apply {
                 text = "${match.title}  (${match.scorePreview})"
                 textSize = 14f
                 setTextColor(if (isPicked) Color.parseColor("#A7F3D0") else Color.WHITE)
                 setBackgroundColor(if (isPicked) Color.parseColor("#1E293B") else Color.parseColor("#111827"))
                 setPadding(28, 20, 28, 20)
-                val lp = LinearLayout.LayoutParams(
+                layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = 12
-                }
-                layoutParams = lp
+                ).apply { bottomMargin = 12 }
                 setOnClickListener {
                     selectedMatch = match
                     scores[selectedSport] = match.scorePreview
@@ -290,8 +255,7 @@ class OverlayControlActivity : AppCompatActivity() {
                     refreshUi()
                     sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
                 }
-            }
-            matchListContainer.addView(row)
+            })
         }
     }
 
@@ -302,13 +266,10 @@ class OverlayControlActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#1E293B"))
             setPadding(32, 24, 32, 24)
-            val lp = LinearLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = 18
-            }
-            layoutParams = lp
+            ).apply { bottomMargin = 18 }
             setOnClickListener { onClick() }
         }
     }
@@ -316,16 +277,10 @@ class OverlayControlActivity : AppCompatActivity() {
     private fun refreshUi() {
         for ((sport, btn) in sportButtons) {
             val active = sport == selectedSport
-            btn.setBackgroundColor(
-                if (active) Color.parseColor("#1E293B") else Color.parseColor("#111827")
-            )
-            btn.setTextColor(
-                if (active) Color.parseColor("#A7F3D0") else Color.parseColor("#94A3B8")
-            )
+            btn.setBackgroundColor(if (active) Color.parseColor("#1E293B") else Color.parseColor("#111827"))
+            btn.setTextColor(if (active) Color.parseColor("#A7F3D0") else Color.parseColor("#94A3B8"))
         }
-
-        val canDraw = Settings.canDrawOverlays(this)
-        val permLabel = if (canDraw) "Granted" else "Needed"
+        val permLabel = if (Settings.canDrawOverlays(this)) "Granted" else "Needed"
         val pickedLabel = selectedMatch?.title ?: "First match"
         val currentScore = selectedMatch?.scorePreview ?: (scores[selectedSport] ?: "")
         statusText.text = "Sport: ${selectedSport.label} | Overlay: $permLabel\nMatch: $pickedLabel | Score: $currentScore"
