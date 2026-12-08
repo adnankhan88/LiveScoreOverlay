@@ -211,10 +211,12 @@ class OverlayControlActivity : AppCompatActivity() {
             return false
         }
 
-        val minStr = obj.optString("minute", "").trim()
-        val hasLiveMinute = minStr.isNotEmpty() && minStr != "null" && !looksLikeTimestamp(minStr)
+        val minStr = listOf(obj.optString("live_minute", ""), obj.optString("minute", ""))
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && it != "null" && !looksLikeTimestamp(it) }
+            .orEmpty()
 
-        return hasLiveMinute ||
+        return minStr.isNotEmpty() ||
             statusStr.contains("active") ||
             statusStr.contains("live") ||
             statusStr.contains("started") ||
@@ -244,9 +246,14 @@ class OverlayControlActivity : AppCompatActivity() {
                 .ifBlank { obj.optString("name", "").ifBlank { obj.optString("title", "") }.trim() }
             if (title.isBlank()) continue
 
+            val homeScore = obj.opt("home_score")?.toString()?.trim().orEmpty()
+            val awayScore = obj.opt("away_score")?.toString()?.trim().orEmpty()
+            val hasHomeAwayScore = homeScore.isNotEmpty() && awayScore.isNotEmpty() && homeScore != "null" && awayScore != "null"
+
             val scoreObj = obj.optJSONObject("score")
             val directScore = obj.optString("score", "").ifBlank { obj.optString("result", "") }.trim()
             val scoreRaw = when {
+                hasHomeAwayScore -> "$homeScore-$awayScore"
                 directScore.isNotEmpty() && directScore != "null" && !looksLikeTimestamp(directScore) -> directScore
                 scoreObj != null -> {
                     val h = scoreObj.opt("home")?.toString()?.trim().orEmpty()
@@ -255,7 +262,7 @@ class OverlayControlActivity : AppCompatActivity() {
                 }
                 else -> ""
             }
-            val minOrOver = listOf(obj.optString("minute", ""), obj.optString("overs", ""))
+            val minOrOver = listOf(obj.optString("live_minute", ""), obj.optString("minute", ""), obj.optString("overs", ""))
                 .map { it.trim() }
                 .firstOrNull { it.isNotEmpty() && it != "null" && !looksLikeTimestamp(it) }
                 .orEmpty()
