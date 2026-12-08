@@ -136,84 +136,136 @@ class OverlayControlActivity : AppCompatActivity() {
         })
         return scroll
     }
-        private fun showOrUpdateOverlay(scoreText: String) {
-        if (overlayView != null) {
-            overlayView?.text = scoreText
-            return
-        }
-
-        val tv = TextView(this).apply {
-            text = scoreText
-            textSize = 10f
-            setTextColor(Color.argb(115, 167, 243, 208))
-            setPadding(12, 4, 16, 8)
-        }
-
-        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            layoutType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            x = 12
-            y = 12
-        }
-
-        windowManager.addView(tv, params)
-        overlayView = tv
-    }
-
-    private fun removeOverlay() {
-        overlayView?.let {
-            try {
-                windowManager.removeView(it)
+        private fun loadLiveMatches() {
+        val sportAtRequest = selectedSport
+        statusText.text = "Sport: ${sportAtRequest.label} | Syncing live matches..."
+        Thread {
+            val url = "https://sportscore.com/api/widget/matches/?sport=${sportAtRequest.slug}&limit=50"
+            val parsed = try {
+                val req = Request.Builder().url(url).header("Accept", "application/json").build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) emptyList()
+                    else parseLiveMatches(resp.body?.string().orEmpty())
+                }
             } catch (_: Exception) {
+                emptyList()
             }
+            mainHandler.post {
+                if (selectedSport != sportAtRequest) return@post
+                liveMatchList.clear()
+                liveMatchList.addAll(parsed)
+                if (selectedMatch != null && liveMatchList.none { it.key == selectedMatch?.key }) {
+                    selectedMatch = null
+                }
+                if (selectedMatch == null && liveMatchList.isNotEmpty()) {
+                    selectedMatch = liveMatchList.first()
+                }
+                renderMatchList()
+                refreshUi()
+            }
+        }.start()
+    }
+
+    private fun looksLikeTimestamp(value: String): Boolean {
+        return (value.contains("T") && value.contains(":")) || value.startsWith("202") || value.contains("+00:00")
+    }
+
+    private fun findMatchArray(root: JSONObject): JSONArray? {
+        for (key in listOf("matches", "data", "events", "results", "items")) {
+            val arr = root.optJSONArray(key)
+            if (arr != null && arr.length() > 0) return arr
         }
-        overlayView = null
-    }
-
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Corner Score Overlay",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
+        val names = root.names() ?: return null
+        for (i in 0 until names.length()) {
+            val arr = root.optJSONArray(names.optString(i))
+            if (arr != null && arr.length() > 0) return arr
         }
+        return null
     }
 
-    private fun buildServiceNotification(): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_popup_reminder)
-            .setContentTitle("Score Overlay Active")
-            .setContentText("Auto-updating corner score every 60s")
-            .setOngoing(true)
-            .build()
+    private fun extractTeamName(obj: JSONObject, objKey: String, strKey: String): String {
+        val subObj = obj.optJSONObject(objKey)
+        if (subObj != null) {
+            val n = subObj.optString("name", "").ifBlank { subObj.optString("short_name", "") }.ifBlank { subObj.optString("title", "") }.trim()
+            if (n.isNotEmpty() && n != "null") return n
+        }
+        val direct = obj.optString(strKey, "").trim()
+        return if (direct.isNotEmpty() && direct != "null") direct else ""
     }
 
-    override fun onDestroy() {
-        stopPolling()
-        removeOverlay()
-        super.onDestroy()
+    private fun isMatchLive(obj: JSONObject): Boolean {
+        if (obj.optBoolean("is_live", false) || obj.optBoolean("live", false)) return true
+        val statusStr = listOf(
+            obj.optString("status", ""),
+            obj.optString("state", ""),
+            obj.optString("match_status", ""),
+            obj.optString("period", "")
+        ).joinToString(" ").lowercase().trim()
+
+        if (statusStr.contains("finished") || statusStr.contains("ended") || statusStr.contains("ft") ||
+            statusStr.contains("full time") || statusStr.contains("completed") || statusStr.contains("upcoming") ||
+            statusStr.contains("not_started") || statusStr.contains("not started") || statusStr.contains("scheduled")
+        ) {
+            return false
+        }
+
+        val minStr = obj.optString("minute", "").trim()
+        val hasLiveMinute = minStr.isNotEmpty() && minStr != "null" && !looksLikeTimestamp(minStr) &&
+            !minStr.equals("ft", ignoreCase = true)
+
+        return hasLiveMinute ||
+            statusStr.contains("live") ||
+            statusStr.contains("inprogress") ||
+            statusStr.contains("in_progress") ||
+            statusStr.contains("in play") ||
+            statusStr.contains("1st") ||
+            statusStr.contains("2nd") ||
+            statusStr.contains("ht") ||
+            statusStr.contains("half") ||
+            statusStr.contains("set") ||
+            statusStr.contains("innings")
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-}
-    private fun renderMatchList() {
+    private fun parseLiveMatches(rawJson: String): List<MatchOption> {
+        if (rawJson.isBlank()) return emptyList()
+        val trimmed = rawJson.trim()
+        val arr: JSONArray = if (trimmed.startsWith("[")) JSONArray(trimmed)
+        else findMatchArray(JSONObject(trimmed)) ?: return emptyList()
+
+        val out = mutableListOf<MatchOption>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (!isMatchLive(obj)) continue
+
+            val home = extractTeamName(obj, "home_team", "home").ifEmpty { extractTeamName(obj, "team1", "team_1") }
+            val away = extractTeamName(obj, "away_team", "away").ifEmpty { extractTeamName(obj, "team2", "team_2") }
+            val title = listOf(home, away).filter { it.isNotEmpty() }.joinToString(" vs ")
+                .ifBlank { obj.optString("name", "").ifBlank { obj.optString("title", "") }.trim() }
+            if (title.isBlank()) continue
+
+            val scoreObj = obj.optJSONObject("score")
+            val directScore = obj.optString("score", "").ifBlank { obj.optString("result", "") }.trim()
+            val scoreRaw = when {
+                directScore.isNotEmpty() && directScore != "null" && !looksLikeTimestamp(directScore) -> directScore
+                scoreObj != null -> {
+                    val h = scoreObj.opt("home")?.toString()?.trim().orEmpty()
+                    val a = scoreObj.opt("away")?.toString()?.trim().orEmpty()
+                    if (h.isNotEmpty() && a.isNotEmpty() && h != "null" && a != "null") "$h-$a" else ""
+                }
+                else -> ""
+            }
+            val minOrOver = listOf(obj.optString("minute", ""), obj.optString("overs", ""))
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && it != "null" && !looksLikeTimestamp(it) }
+                .orEmpty()
+            val scoreText = listOf(scoreRaw, minOrOver).filter { it.isNotEmpty() }.joinToString(" ")
+            val idVal = obj.opt("id")?.toString()?.trim().orEmpty()
+            val key = if (idVal.isNotEmpty() && idVal != "null") idVal else title
+            out.add(MatchOption(key = key, title = title, scoreText = scoreText))
+        }
+        return out
+    }
+        private fun renderMatchList() {
         matchListContainer.removeAllViews()
         if (liveMatchList.isEmpty()) {
             matchListContainer.addView(TextView(this).apply {
