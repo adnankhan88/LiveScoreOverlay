@@ -19,14 +19,33 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 class OverlayControlActivity : AppCompatActivity() {
 
-    enum class TrackedSport(val label: String, val sportId: Int) {
-        FOOTBALL("Football", 1),
-        TENNIS("Tennis", 2)
+    enum class TrackedSport(val label: String, val baseUrl: String, val isFootball: Boolean, val isCricket: Boolean) {
+        FOOTBALL(
+            "Football",
+            "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard",
+            isFootball = true,
+            isCricket = false
+        ),
+        CRICKET(
+            "Cricket",
+            "https://site.api.espn.com/apis/site/v2/sports/cricket/score",
+            isFootball = false,
+            isCricket = true
+        ),
+        TENNIS(
+            "Tennis",
+            "https://site.api.espn.com/apis/site/v2/sports/tennis/scoreboard",
+            isFootball = false,
+            isCricket = false
+        )
     }
 
     enum class MatchBucket { LIVE, UPCOMING }
@@ -43,10 +62,6 @@ class OverlayControlActivity : AppCompatActivity() {
         val overlayValue: String get() = if (detailText.isNotBlank()) detailText else badge
     }
 
-    private val rapidApiHost = "sportscore1.p.rapidapi.com"
-    private val rapidApiKey = "YOUR_RAPIDAPI_KEY"
-    private val rapidApiBaseUrl = "https://$rapidApiHost"
-
     private var selectedSport = TrackedSport.FOOTBALL
     private var selectedMatch: MatchOption? = null
     private var lastKnownGoodMatch: MatchOption? = null
@@ -62,16 +77,34 @@ class OverlayControlActivity : AppCompatActivity() {
         .cache(null)
         .build()
 
+    private var isScreenActive = false
+    private val autoRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (!isScreenActive) return
+            loadMatches(silentAuto = true)
+            mainHandler.postDelayed(this, 10_000L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildScreen())
         refreshUi()
-        loadMatches()
+        loadMatches(silentAuto = false)
     }
 
     override fun onResume() {
         super.onResume()
+        isScreenActive = true
         refreshUi()
+        mainHandler.removeCallbacks(autoRefreshRunnable)
+        mainHandler.postDelayed(autoRefreshRunnable, 10_000L)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isScreenActive = false
+        mainHandler.removeCallbacks(autoRefreshRunnable)
     }
 
     private fun buildScreen(): View {
@@ -88,7 +121,7 @@ class OverlayControlActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Live in-progress feed • Tap to select"
+            text = "Auto-updates every 10s • Tap to select"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 6, 0, 20)
@@ -108,7 +141,7 @@ class OverlayControlActivity : AppCompatActivity() {
                     selectedSport = sport
                     selectedMatch = null
                     refreshUi()
-                    loadMatches()
+                    loadMatches(silentAuto = false)
                 }
             }
             sportRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
@@ -117,7 +150,7 @@ class OverlayControlActivity : AppCompatActivity() {
         sportButtons = btnMap
         root.addView(sportRow)
 
-        root.addView(makeActionButton("Refresh Matches") { loadMatches() })
+        root.addView(makeActionButton("Refresh Matches") { loadMatches(silentAuto = false) })
 
         statusText = TextView(this).apply {
             textSize = 13f
@@ -152,64 +185,78 @@ class OverlayControlActivity : AppCompatActivity() {
         })
         return scroll
     }
-        private fun loadMatches() {
+        private fun loadMatches(silentAuto: Boolean) {
         val sportAtRequest = selectedSport
-        statusText.text = "Sport: ${sportAtRequest.label} | Loading live events..."
+        if (!silentAuto) {
+            statusText.text = "Sport: ${sportAtRequest.label} | Syncing live feed..."
+        }
 
         Thread {
-            val cacheBuster = System.currentTimeMillis()
-            val url = "$rapidApiBaseUrl/${sportAtRequest.sportId}/events/live?_t=$cacheBuster"
+            val ts = System.currentTimeMillis()
+            val sep = if (sportAtRequest.baseUrl.contains("?")) "&" else "?"
+            val url = "${sportAtRequest.baseUrl}${sep}_t=$ts"
             var httpCode = -1
             var fetchSucceeded = false
 
-            val liveEvents = try {
+            val parsed = try {
                 val req = Request.Builder()
                     .url(url)
                     .cacheControl(CacheControl.FORCE_NETWORK)
                     .header("Accept", "application/json")
                     .header("Cache-Control", "no-cache, no-store, must-revalidate")
                     .header("Pragma", "no-cache")
-                    .header("x-rapidapi-host", rapidApiHost)
-                    .header("x-rapidapi-key", rapidApiKey)
                     .build()
 
                 httpClient.newCall(req).execute().use { resp ->
                     httpCode = resp.code
                     val bodyStr = resp.body?.string().orEmpty()
-                    Log.d("LiveScoreStatus", "Sport=${sportAtRequest.label} HTTP=$httpCode bytes=${bodyStr.length}")
+                    Log.d("LiveScoreStatus", "ESPN ${sportAtRequest.label} HTTP=$httpCode bytes=${bodyStr.length}")
                     if (resp.isSuccessful && httpCode != 429 && bodyStr.isNotBlank()) {
                         fetchSucceeded = true
-                        parseLiveEvents(bodyStr)
+                        parseEspnEvents(bodyStr, sportAtRequest)
                     } else {
-                        Log.w("LiveScoreStatus", "HTTP $httpCode for ${sportAtRequest.label}")
                         emptyList()
                     }
                 }
             } catch (ex: Exception) {
-                Log.e("LiveScoreStatus", "Fetch failed ${sportAtRequest.label}: ${ex.message}", ex)
+                Log.e("LiveScoreStatus", "ESPN fetch error ${sportAtRequest.label}: ${ex.message}", ex)
                 emptyList()
             }
+
+            val liveSorted = parsed
+                .filter { it.bucket == MatchBucket.LIVE }
+                .sortedByDescending { it.startEpochMs }
+
+            val upcomingSorted = parsed
+                .filter { it.bucket == MatchBucket.UPCOMING }
+                .sortedBy { if (it.startEpochMs > 0L) it.startEpochMs else Long.MAX_VALUE }
 
             mainHandler.post {
                 if (selectedSport != sportAtRequest) return@post
 
                 if (fetchSucceeded) {
                     liveMatches.clear()
-                    liveMatches.addAll(liveEvents)
+                    liveMatches.addAll(liveSorted)
                     upcomingMatches.clear()
+                    upcomingMatches.addAll(upcomingSorted)
 
-                    val existingPick = selectedMatch?.let { cur -> liveEvents.find { it.key == cur.key } }
-                    selectedMatch = existingPick ?: liveEvents.firstOrNull() ?: lastKnownGoodMatch
+                    val combined = liveSorted + upcomingSorted
+                    val prevKey = selectedMatch?.key
+                    val matchedExisting = prevKey?.let { key -> combined.find { it.key == key } }
+
+                    selectedMatch = when {
+                        matchedExisting != null -> matchedExisting
+                        liveSorted.isNotEmpty() -> liveSorted.first()
+                        upcomingSorted.isNotEmpty() -> upcomingSorted.first()
+                        else -> lastKnownGoodMatch
+                    }
+
                     if (selectedMatch != null) {
                         lastKnownGoodMatch = selectedMatch
                         sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
                     }
-                } else {
-                    if (selectedMatch == null && lastKnownGoodMatch != null) {
-                        selectedMatch = lastKnownGoodMatch
-                    }
-                    val note = if (httpCode == 429) "Rate limited (429) — keeping last score" else "Fetch error ($httpCode) — keeping last score"
-                    statusText.text = "Sport: ${sportAtRequest.label} | $note"
+                } else if (selectedMatch == null && lastKnownGoodMatch != null) {
+                    selectedMatch = lastKnownGoodMatch
                 }
 
                 renderMatchList()
@@ -218,123 +265,119 @@ class OverlayControlActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun findEventsArray(root: JSONObject): JSONArray? {
-        for (key in listOf("events", "data", "matches", "results", "items")) {
-            val arr = root.optJSONArray(key)
-            if (arr != null && arr.length() > 0) return arr
-        }
-        val names = root.names() ?: return null
-        for (i in 0 until names.length()) {
-            val arr = root.optJSONArray(names.optString(i))
-            if (arr != null && arr.length() > 0) return arr
-        }
-        return null
-    }
-
-    private fun extractTeamName(obj: JSONObject, vararg keys: String): String {
-        for (key in keys) {
-            val subObj = obj.optJSONObject(key)
-            if (subObj != null) {
-                val name = subObj.optString("name", "")
-                    .ifBlank { subObj.optString("short_name", "") }
-                    .ifBlank { subObj.optString("title", "") }
-                    .trim()
-                if (name.isNotEmpty() && !name.equals("null", ignoreCase = true)) return name
+    private fun parseIsoToEpochMs(rawDate: String): Long {
+        if (rawDate.isBlank()) return 0L
+        for (pattern in listOf("yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mmX", "yyyy-MM-dd'T'HH:mm:ssX")) {
+            try {
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                sdf.parse(rawDate.trim())?.let { return it.time }
+            } catch (_: Exception) {
             }
-            val direct = obj.optString(key, "").trim()
-            if (direct.isNotEmpty() && !direct.equals("null", ignoreCase = true)) return direct
         }
-        return ""
-    }
-        private fun safeIntOrZero(value: Any?): Int {
-        if (value == null || value == JSONObject.NULL) return 0
-        val str = value.toString().trim()
-        if (str.isEmpty() || str.equals("null", ignoreCase = true)) return 0
-        return str.toIntOrNull() ?: str.toDoubleOrNull()?.toInt() ?: 0
+        return 0L
     }
 
-    private fun computeElapsedMinute(obj: JSONObject): String {
-        val timeDetails = obj.optJSONObject("time_details")
-        val rawStart = timeDetails?.opt("currentPeriodStartTimestamp") ?: obj.opt("currentPeriodStartTimestamp")
-        val startSecOrMs = when (rawStart) {
-            null, JSONObject.NULL -> 0L
-            is Number -> rawStart.toLong()
-            else -> rawStart.toString().trim().toLongOrNull() ?: 0L
-        }
-        if (startSecOrMs <= 0L) return ""
+    private fun collectEventsArrays(root: JSONObject): List<JSONArray> {
+        val arrays = mutableListOf<JSONArray>()
+        root.optJSONArray("events")?.let { if (it.length() > 0) arrays.add(it) }
 
-        val periodStartMs = if (startSecOrMs < 10_000_000_000L) startSecOrMs * 1000L else startSecOrMs
-        val elapsedRawMinutes = ((System.currentTimeMillis() - periodStartMs) / 60_000L).coerceAtLeast(0L)
-
-        val statusMore = obj.optString("status_more", "").lowercase(Locale.US).trim()
-        val isSecondHalf = statusMore.contains("2nd half") || statusMore.contains("second half") || statusMore == "2h"
-        val baseOffset = if (isSecondHalf) 45L else 0L
-        val totalMinute = (baseOffset + elapsedRawMinutes).coerceAtMost(130L)
-        return "$totalMinute'"
-    }
-
-    private fun formatLiveScoreLine(obj: JSONObject): String {
-        val homeTeam = extractTeamName(obj, "home_team", "home", "team1").ifBlank { "HOME" }
-        val awayTeam = extractTeamName(obj, "away_team", "away", "team2").ifBlank { "AWAY" }
-
-        val homeScoreObj = obj.optJSONObject("home_score")
-        val awayScoreObj = obj.optJSONObject("away_score")
-
-        val homeGoals = safeIntOrZero(homeScoreObj?.opt("current") ?: obj.opt("home_score"))
-        val awayGoals = safeIntOrZero(awayScoreObj?.opt("current") ?: obj.opt("away_score"))
-
-        val minuteLabel = computeElapsedMinute(obj)
-        val scorePart = "$homeTeam $homeGoals - $awayGoals $awayTeam"
-        return if (minuteLabel.isNotBlank()) "$scorePart • $minuteLabel" else scorePart
-    }
-
-    private fun parseLiveEvents(rawJson: String): List<MatchOption> {
-        if (rawJson.isBlank()) return emptyList()
-        val trimmed = rawJson.trim()
-        val arr: JSONArray = if (trimmed.startsWith("[")) JSONArray(trimmed)
-        else findEventsArray(JSONObject(trimmed)) ?: return emptyList()
-
-        val parsed = mutableListOf<MatchOption>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val statusVal = obj.optString("status", "").lowercase(Locale.US).trim()
-            if (statusVal != "inprogress") continue
-
-            val idRaw = obj.opt("id")?.toString()?.trim().orEmpty()
-            val homeTeam = extractTeamName(obj, "home_team", "home", "team1")
-            val awayTeam = extractTeamName(obj, "away_team", "away", "team2")
-            val title = listOf(homeTeam, awayTeam).filter { it.isNotEmpty() }.joinToString(" vs ")
-                .ifBlank { obj.optString("name", "").trim() }
-            if (title.isBlank()) continue
-
-            val eventKey = if (idRaw.isNotEmpty() && !idRaw.equals("null", ignoreCase = true)) {
-                idRaw
-            } else {
-                "$title-$i"
+        val leagues = root.optJSONArray("leagues")
+        if (leagues != null) {
+            for (i in 0 until leagues.length()) {
+                leagues.optJSONObject(i)?.optJSONArray("events")?.let { if (it.length() > 0) arrays.add(it) }
             }
-
-            val timeDetails = obj.optJSONObject("time_details")
-            val rawTs = timeDetails?.opt("currentPeriodStartTimestamp")
-            val startEpochMs = when (rawTs) {
-                null, JSONObject.NULL -> 0L
-                is Number -> if (rawTs.toLong() < 10_000_000_000L) rawTs.toLong() * 1000L else rawTs.toLong()
-                else -> {
-                    val num = rawTs.toString().trim().toLongOrNull() ?: 0L
-                    if (num in 1L..9_999_999_999L) num * 1000L else num
+        }
+        val sports = root.optJSONArray("sports")
+        if (sports != null) {
+            for (i in 0 until sports.length()) {
+                val spObj = sports.optJSONObject(i) ?: continue
+                spObj.optJSONArray("events")?.let { if (it.length() > 0) arrays.add(it) }
+                val spLeagues = spObj.optJSONArray("leagues") ?: continue
+                for (j in 0 until spLeagues.length()) {
+                    spLeagues.optJSONObject(j)?.optJSONArray("events")?.let { if (it.length() > 0) arrays.add(it) }
                 }
             }
-
-            parsed.add(
-                MatchOption(
-                    key = eventKey,
-                    title = title,
-                    bucket = MatchBucket.LIVE,
-                    detailText = formatLiveScoreLine(obj),
-                    startEpochMs = startEpochMs
-                )
-            )
         }
-        return parsed.distinctBy { it.key }.sortedByDescending { it.startEpochMs }
+        return arrays
+    }
+        private fun formatClock(rawClock: String, sport: TrackedSport): String {
+        val clean = rawClock.trim()
+        if (clean.isEmpty() || clean.equals("null", ignoreCase = true) || clean == "0:00" || clean == "0.0") {
+            return ""
+        }
+        return when {
+            sport.isFootball && !clean.endsWith("'") -> "$clean'"
+            sport.isCricket && !clean.endsWith(" ov") -> "$clean ov"
+            else -> clean
+        }
+    }
+
+    private fun formatStartTime(epochMs: Long): String {
+        if (epochMs <= 0L) return "Upcoming"
+        val sdf = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
+        return sdf.format(Date(epochMs))
+    }
+
+    private fun parseEspnEvents(rawJson: String, sport: TrackedSport): List<MatchOption> {
+        if (rawJson.isBlank()) return emptyList()
+        val root = JSONObject(rawJson.trim())
+        val eventArrays = collectEventsArrays(root)
+        val out = mutableListOf<MatchOption>()
+
+        for (arr in eventArrays) {
+            for (i in 0 until arr.length()) {
+                val ev = arr.optJSONObject(i) ?: continue
+                val statusObj = ev.optJSONObject("status")
+                val state = statusObj?.optJSONObject("type")?.optString("state", "")?.lowercase(Locale.US)?.trim().orEmpty()
+                if (state != "in" && state != "pre") continue
+
+                val bucket = if (state == "in") MatchBucket.LIVE else MatchBucket.UPCOMING
+                val id = ev.optString("id", "").trim().ifBlank { "$state-$i" }
+                val startEpochMs = parseIsoToEpochMs(ev.optString("date", ""))
+
+                val competitions = ev.optJSONArray("competitions")
+                val comp0 = competitions?.optJSONObject(0)
+                val competitors = comp0?.optJSONArray("competitors") ?: ev.optJSONArray("competitors")
+
+                val c0 = competitors?.optJSONObject(0)
+                val c1 = competitors?.optJSONObject(1)
+
+                val abbr0 = c0?.optJSONObject("team")?.optString("abbreviation", "")
+                    ?.ifBlank { c0.optJSONObject("athlete")?.optString("shortName", "") ?: "" }
+                    ?.trim().orEmpty().ifBlank { "T1" }
+                val abbr1 = c1?.optJSONObject("team")?.optString("abbreviation", "")
+                    ?.ifBlank { c1.optJSONObject("athlete")?.optString("shortName", "") ?: "" }
+                    ?.trim().orEmpty().ifBlank { "T2" }
+
+                val title = "$abbr0 vs $abbr1"
+                val score0 = c0?.opt("score")?.toString()?.trim().orEmpty().ifBlank { "0" }
+                val score1 = c1?.opt("score")?.toString()?.trim().orEmpty().ifBlank { "0" }
+
+                val compStatusClock = comp0?.optJSONObject("status")?.optString("displayClock", "").orEmpty()
+                val evStatusClock = statusObj?.optString("displayClock", "").orEmpty()
+                val clockLabel = formatClock(compStatusClock.ifBlank { evStatusClock }, sport)
+
+                val detailText = if (bucket == MatchBucket.LIVE) {
+                    val baseScore = if (sport.isCricket) "$abbr0 $score0 • $abbr1 $score1" else "$abbr0 $score0 - $score1 $abbr1"
+                    if (clockLabel.isNotBlank()) "$baseScore • $clockLabel" else baseScore
+                } else {
+                    formatStartTime(startEpochMs)
+                }
+
+                out.add(
+                    MatchOption(
+                        key = id,
+                        title = title,
+                        bucket = bucket,
+                        detailText = detailText,
+                        startEpochMs = startEpochMs
+                    )
+                )
+            }
+        }
+        return out.distinctBy { it.key }
     }
         private fun addSectionHeader(title: String, accentHex: String) {
         matchListContainer.addView(TextView(this).apply {
@@ -379,7 +422,7 @@ class OverlayControlActivity : AppCompatActivity() {
         addSectionHeader("LIVE ACTIVE MATCHES (${liveMatches.size})", "#FDE68A")
         if (liveMatches.isEmpty()) {
             matchListContainer.addView(TextView(this).apply {
-                text = "No live active matches right now."
+                text = "No live matches right now (auto-checking every 10s)."
                 textSize = 13f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(4, 2, 0, 10)
@@ -389,12 +432,16 @@ class OverlayControlActivity : AppCompatActivity() {
         }
 
         addSectionHeader("UPCOMING MATCHES (${upcomingMatches.size})", "#93C5FD")
-        matchListContainer.addView(TextView(this).apply {
-            text = "Upcoming matches are not shown in the live feed."
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(4, 2, 0, 10)
-        })
+        if (upcomingMatches.isEmpty()) {
+            matchListContainer.addView(TextView(this).apply {
+                text = "No upcoming matches in current feed."
+                textSize = 13f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(4, 2, 0, 10)
+            })
+        } else {
+            for (match in upcomingMatches) addMatchCard(match)
+        }
     }
 
     private fun makeActionButton(label: String, onClick: () -> Unit): TextView {
@@ -425,7 +472,7 @@ class OverlayControlActivity : AppCompatActivity() {
         } else {
             "None"
         }
-        statusText.text = "Sport: ${selectedSport.label} | Live: ${liveMatches.size} | Overlay: $permLabel\nSelected: $summary"
+        statusText.text = "Sport: ${selectedSport.label} | Live: ${liveMatches.size} | Upcoming: ${upcomingMatches.size} | Overlay: $permLabel\nSelected: $summary"
     }
 
     private fun sendOverlayIntent(actionName: String) {
