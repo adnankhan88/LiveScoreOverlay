@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -17,16 +18,15 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class CornerScoreOverlayService : Service() {
@@ -39,6 +39,14 @@ class CornerScoreOverlayService : Service() {
         const val EXTRA_SPORT_SLUG = "extra_sport_slug"
         const val EXTRA_MATCH_KEY = "extra_match_key"
         const val EXTRA_SCORE_TEXT = "extra_score_text"
+        const val EXTRA_API_URL = "extra_api_url"
+
+        const val PREFS_NAME = "live_score_prefs"
+        const val KEY_SPORT_SLUG = "pref_sport_slug"
+        const val KEY_MATCH_ID = "pref_match_id"
+        const val KEY_SCORE_TEXT = "pref_score_text"
+        const val KEY_API_URL = "pref_api_url"
+        const val KEY_BATTERY_PROMPTED = "pref_battery_prompted"
 
         private const val CHANNEL_ID = "live_score_overlay_channel"
         private const val NOTIFICATION_ID = 1042
@@ -46,15 +54,20 @@ class CornerScoreOverlayService : Service() {
     }
 
     private var windowManager: WindowManager? = null
-    private var overlayView: TextView? = null
+    private var overlayTextView: TextView? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var currentSportSlug: String = "football"
-    private var currentMatchKey: String = ""
+    private var currentMatchId: String = ""
     private var currentScoreText: String = "LIVE"
-    private var isPollingActive: Boolean = false
+    private var currentApiUrl: String = ""
+    private var pulseBright: Boolean = true
+
+    @Volatile
+    private var isLoopRunning: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bgExecutor = Executors.newSingleThreadExecutor()
     private val httpClient = OkHttpClient.Builder()
         .callTimeout(10, TimeUnit.SECONDS)
         .cache(null)
@@ -62,8 +75,11 @@ class CornerScoreOverlayService : Service() {
 
     private val pollRunnable = object : Runnable {
         override fun run() {
-            if (!isPollingActive) return
-            fetchAndUpdateSelectedMatch()
+            if (!isLoopRunning) return
+            bgExecutor.execute {
+                if (!isLoopRunning) return@execute
+                fetchScoreOnce()
+            }
             mainHandler.postDelayed(this, POLL_INTERVAL_MS)
         }
     }
@@ -73,6 +89,7 @@ class CornerScoreOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        loadSavedMatchState()
         acquireWakeLock()
         createNotificationChannel()
     }
@@ -80,50 +97,77 @@ class CornerScoreOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopPollingAndRemoveOverlay()
+                stopServiceAndCleanup()
                 return START_NOT_STICKY
             }
             ACTION_UPDATE -> {
-                readExtras(intent)
-                renderOverlayText()
-                if (isPollingActive) {
-                    fetchAndUpdateSelectedMatch()
-                }
-                return START_STICKY
-            }
-            else -> {
-                readExtras(intent)
+                applyIntentAndSave(intent)
                 startForeground(NOTIFICATION_ID, buildNotification())
                 if (Settings.canDrawOverlays(this)) {
                     ensureOverlayView()
                     renderOverlayText()
                 }
-                startPollingLoop()
+                startPollingLoopIfNeeded()
+                bgExecutor.execute { fetchScoreOnce() }
+                return START_STICKY
+            }
+            else -> {
+                applyIntentAndSave(intent)
+                startForeground(NOTIFICATION_ID, buildNotification())
+                if (Settings.canDrawOverlays(this)) {
+                    ensureOverlayView()
+                    renderOverlayText()
+                }
+                startPollingLoopIfNeeded()
+                bgExecutor.execute { fetchScoreOnce() }
                 return START_STICKY
             }
         }
     }
+        private fun loadSavedMatchState() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        currentSportSlug = prefs.getString(KEY_SPORT_SLUG, "football") ?: "football"
+        currentMatchId = prefs.getString(KEY_MATCH_ID, "") ?: ""
+        currentScoreText = prefs.getString(KEY_SCORE_TEXT, "LIVE") ?: "LIVE"
+        currentApiUrl = prefs.getString(KEY_API_URL, "") ?: ""
+    }
 
-    private fun readExtras(intent: Intent?) {
-        if (intent == null) return
-        intent.getStringExtra(EXTRA_SPORT_SLUG)?.let { if (it.isNotBlank()) currentSportSlug = it.lowercase(Locale.US) }
-        intent.getStringExtra(EXTRA_MATCH_KEY)?.let { currentMatchKey = it }
-        intent.getStringExtra(EXTRA_SCORE_TEXT)?.let { if (it.isNotBlank()) currentScoreText = it }
+    private fun applyIntentAndSave(intent: Intent?) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+
+        intent?.getStringExtra(EXTRA_SPORT_SLUG)?.takeIf { it.isNotBlank() }?.let {
+            currentSportSlug = it.lowercase(Locale.US)
+            editor.putString(KEY_SPORT_SLUG, currentSportSlug)
+        }
+        intent?.getStringExtra(EXTRA_MATCH_KEY)?.let {
+            currentMatchId = it
+            editor.putString(KEY_MATCH_ID, currentMatchId)
+        }
+        intent?.getStringExtra(EXTRA_SCORE_TEXT)?.takeIf { it.isNotBlank() }?.let {
+            currentScoreText = it
+            editor.putString(KEY_SCORE_TEXT, currentScoreText)
+        }
+        intent?.getStringExtra(EXTRA_API_URL)?.takeIf { it.isNotBlank() }?.let {
+            currentApiUrl = it
+            editor.putString(KEY_API_URL, currentApiUrl)
+        }
+        editor.apply()
     }
 
     private fun acquireWakeLock() {
         try {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiveScoreStatus:OverlayPollLock").apply {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiveScoreStatus:BgPollingLock").apply {
                     setReferenceCounted(false)
                 }
             }
             if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(6 * 60 * 60 * 1000L)
+                wakeLock?.acquire(12 * 60 * 60 * 1000L)
             }
         } catch (ex: Exception) {
-            Log.w("LiveScoreStatus", "WakeLock error: ${ex.message}")
+            Log.w("LiveScoreStatus", "WakeLock acquire failed: ${ex.message}")
         }
     }
 
@@ -136,12 +180,13 @@ class CornerScoreOverlayService : Service() {
         }
     }
 
-    private fun startPollingLoop() {
-        isPollingActive = true
+    private fun startPollingLoopIfNeeded() {
+        isLoopRunning = true
         mainHandler.removeCallbacks(pollRunnable)
         mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
     }
-        private fun endpointsForSlug(slug: String): List<String> {
+
+    private fun defaultEndpointsForSport(slug: String): List<String> {
         val ts = System.currentTimeMillis()
         return when (slug) {
             "cricket" -> listOf(
@@ -159,41 +204,59 @@ class CornerScoreOverlayService : Service() {
         }
     }
 
-    private fun fetchAndUpdateSelectedMatch() {
-        val slug = currentSportSlug
-        val targetKey = currentMatchKey
-        Thread {
-            try {
-                for (url in endpointsForSlug(slug)) {
-                    val req = Request.Builder()
-                        .url(url)
-                        .cacheControl(CacheControl.FORCE_NETWORK)
-                        .header("Accept", "application/json")
-                        .build()
+    private fun candidateUrls(): List<String> {
+        val ts = System.currentTimeMillis()
+        val list = mutableListOf<String>()
+        if (currentApiUrl.isNotBlank()) {
+            val sep = if (currentApiUrl.contains("?")) "&" else "?"
+            list.add("${currentApiUrl}${sep}_t=$ts")
+        }
+        list.addAll(defaultEndpointsForSport(currentSportSlug))
+        return list.distinct()
+    }
 
-                    httpClient.newCall(req).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
-                        if (resp.isSuccessful && body.isNotBlank()) {
-                            val updatedText = extractUpdatedScore(body, slug, targetKey)
-                            if (!updatedText.isNullOrBlank()) {
-                                mainHandler.post {
-                                    currentScoreText = updatedText
-                                    renderOverlayText()
-                                }
-                                return@Thread
+    private fun fetchScoreOnce() {
+        val slug = currentSportSlug
+        val targetId = currentMatchId
+        for (url in candidateUrls()) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .header("Accept", "application/json")
+                    .header("Cache-Control", "no-cache")
+                    .build()
+
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && body.isNotBlank()) {
+                        val parsedText = extractScoreForMatch(body, slug, targetId)
+                        if (!parsedText.isNullOrBlank()) {
+                            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit().putString(KEY_SCORE_TEXT, parsedText).apply()
+                            mainHandler.post {
+                                if (!isLoopRunning) return@post
+                                currentScoreText = parsedText
+                                pulseBright = !pulseBright
+                                renderOverlayText()
                             }
+                            return
                         }
                     }
                 }
             } catch (ex: Exception) {
-                Log.d("LiveScoreStatus", "Bg poll error: ${ex.message}")
+                Log.d("LiveScoreStatus", "Background poll error: ${ex.message}")
             }
-        }.start()
+        }
+        mainHandler.post {
+            if (!isLoopRunning) return@post
+            pulseBright = !pulseBright
+            renderOverlayText()
+        }
     }
-
-    private fun extractUpdatedScore(rawJson: String, slug: String, targetKey: String): String? {
+        private fun extractScoreForMatch(rawJson: String, slug: String, targetId: String): String? {
         val root = JSONObject(rawJson.trim())
-        val events = root.optJSONArray("events") ?: return null
+        val events = root.optJSONArray("events") ?: root.optJSONArray("scores") ?: return null
         val comps = mutableListOf<Pair<String, JSONObject>>()
 
         for (i in 0 until events.length()) {
@@ -210,17 +273,16 @@ class CornerScoreOverlayService : Service() {
                     }
                 }
             } else {
-                val evComps = ev.optJSONArray("competitions")
-                val c0 = evComps?.optJSONObject(0) ?: ev
-                comps.add(evId to c0)
+                val comp0 = ev.optJSONArray("competitions")?.optJSONObject(0) ?: ev
+                comps.add(evId to comp0)
             }
         }
 
-        val chosen = comps.firstOrNull { it.first == targetKey && targetKey.isNotBlank() }?.second
+        val chosen = comps.firstOrNull { targetId.isNotBlank() && it.first == targetId }?.second
             ?: comps.firstOrNull { (_, cObj) ->
                 val st = cObj.optJSONObject("status")?.optJSONObject("type")?.optString("state", "")
                     ?.lowercase(Locale.US).orEmpty()
-                st == "in"
+                st == "in" || st == "live"
             }?.second ?: return null
 
         val competitors = chosen.optJSONArray("competitors") ?: return null
@@ -237,8 +299,8 @@ class CornerScoreOverlayService : Service() {
 
         val stObj = chosen.optJSONObject("status")
         val clock = stObj?.optString("displayClock", "").orEmpty().trim()
-        val detail = stObj?.optJSONObject("type")?.optString("shortDetail", "")
-            ?.ifBlank { stObj.optJSONObject("type")?.optString("detail", "") ?: "" }?.trim().orEmpty()
+        val detail = stObj?.optJSONObject("type")?.optString("detail", "")
+            ?.ifBlank { stObj.optJSONObject("type")?.optString("shortDetail", "") ?: "" }?.trim().orEmpty()
 
         val tag = when {
             clock.isNotEmpty() && clock != "0:00" -> if (slug == "football" && !clock.endsWith("'")) "$clock'" else clock
@@ -255,7 +317,7 @@ class CornerScoreOverlayService : Service() {
     }
 
     private fun ensureOverlayView() {
-        if (overlayView != null) return
+        if (overlayTextView != null) return
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -276,7 +338,7 @@ class CornerScoreOverlayService : Service() {
         }
 
         val tv = TextView(this).apply {
-            text = currentScoreText
+            text = formatWithPulse(currentScoreText, pulseBright)
             textSize = 11f
             setTextColor(Color.parseColor("#CBD5E1"))
             setBackgroundColor(Color.parseColor("#990B0F14"))
@@ -308,23 +370,32 @@ class CornerScoreOverlayService : Service() {
         }
 
         windowManager?.addView(tv, params)
-        overlayView = tv
+        overlayTextView = tv
+    }
+
+    private fun formatWithPulse(scoreText: String, bright: Boolean): String {
+        val dot = if (bright) "●" else "○"
+        return "$dot $scoreText"
     }
 
     private fun renderOverlayText() {
-        overlayView?.text = currentScoreText
+        overlayTextView?.let { tv ->
+            tv.text = formatWithPulse(currentScoreText, pulseBright)
+            tv.setTextColor(if (pulseBright) Color.parseColor("#E2E8F0") else Color.parseColor("#94A3B8"))
+        }
     }
 
-    private fun stopPollingAndRemoveOverlay() {
-        isPollingActive = false
+    private fun stopServiceAndCleanup() {
+        isLoopRunning = false
         mainHandler.removeCallbacks(pollRunnable)
-        overlayView?.let { v ->
+        bgExecutor.shutdownNow()
+        overlayTextView?.let { v ->
             try {
                 windowManager?.removeView(v)
             } catch (_: Exception) {
             }
         }
-        overlayView = null
+        overlayTextView = null
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -341,15 +412,16 @@ class CornerScoreOverlayService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Live Score Status")
-            .setContentText("Background score polling active")
+            .setContentText("10s background score polling active")
             .setSmallIcon(android.R.drawable.ic_popup_sync)
             .setOngoing(true)
             .build()
     }
 
     override fun onDestroy() {
-        isPollingActive = false
+        isLoopRunning = false
         mainHandler.removeCallbacks(pollRunnable)
+        bgExecutor.shutdownNow()
         releaseWakeLock()
         super.onDestroy()
     }
