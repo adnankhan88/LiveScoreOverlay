@@ -9,12 +9,19 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 class CornerScoreOverlayService : Service() {
 
@@ -25,10 +32,34 @@ class CornerScoreOverlayService : Service() {
         const val ACTION_UPDATE = "ACTION_UPDATE"
         const val ACTION_STOP = "ACTION_STOP"
         const val EXTRA_SCORE_TEXT = "EXTRA_SCORE_TEXT"
+        const val EXTRA_SPORT_SLUG = "EXTRA_SPORT_SLUG"
+        private const val POLL_INTERVAL_MS = 60_000L
     }
 
     private lateinit var windowManager: WindowManager
     private var overlayView: TextView? = null
+    private var activeSportSlug: String = "football"
+    private var lastKnownScore: String = "2-1 67'"
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val httpClient = OkHttpClient.Builder()
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            Thread {
+                val fetched = fetchCompactScore(activeSportSlug)
+                handler.post {
+                    if (!fetched.isNullOrBlank()) {
+                        lastKnownScore = fetched
+                    }
+                    overlayView?.text = lastKnownScore
+                }
+            }.start()
+            handler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -39,16 +70,21 @@ class CornerScoreOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopPolling()
                 removeOverlay()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_UPDATE -> {
-                val updatedText = intent.getStringExtra(EXTRA_SCORE_TEXT)
-                if (!updatedText.isNullOrBlank()) {
-                    overlayView?.text = updatedText
+                intent.getStringExtra(EXTRA_SPORT_SLUG)?.let { activeSportSlug = it }
+                intent.getStringExtra(EXTRA_SCORE_TEXT)?.let {
+                    if (it.isNotBlank()) {
+                        lastKnownScore = it
+                        overlayView?.text = lastKnownScore
+                    }
                 }
+                restartPollingNow()
                 return START_STICKY
             }
             else -> {
@@ -56,12 +92,62 @@ class CornerScoreOverlayService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                intent?.getStringExtra(EXTRA_SPORT_SLUG)?.let { activeSportSlug = it }
+                intent?.getStringExtra(EXTRA_SCORE_TEXT)?.let {
+                    if (it.isNotBlank()) lastKnownScore = it
+                }
                 startForeground(NOTIF_ID, buildServiceNotification())
-                val initialText = intent?.getStringExtra(EXTRA_SCORE_TEXT) ?: "120/1 14.2"
-                showOrUpdateOverlay(initialText)
+                showOrUpdateOverlay(lastKnownScore)
+                restartPollingNow()
             }
         }
         return START_STICKY
+    }
+
+    private fun restartPollingNow() {
+        handler.removeCallbacks(pollRunnable)
+        handler.post(pollRunnable)
+    }
+
+    private fun stopPolling() {
+        handler.removeCallbacks(pollRunnable)
+    }
+
+    private fun fetchCompactScore(sportSlug: String): String? {
+        val url = "https://sportscore.com/api/widget/matches/?sport=$sportSlug&limit=10"
+        val request = Request.Builder().url(url).build()
+        return try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val raw = response.body?.string() ?: return null
+                extractBestScore(raw)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractBestScore(rawJson: String): String? {
+        val root = JSONObject(rawJson)
+        val matches: JSONArray = root.optJSONArray("matches")
+            ?: root.optJSONArray("data")
+            ?: return null
+        if (matches.length() == 0) return null
+
+        val first = matches.optJSONObject(0) ?: return null
+        val score = first.optString("score", "")
+            .ifBlank { first.optJSONObject("score")?.toString() ?: "" }
+            .ifBlank { first.optString("result", "") }
+        val timeOrOver = first.optString("time", "")
+            .ifBlank { first.optString("minute", "") }
+            .ifBlank { first.optString("overs", "") }
+            .ifBlank { first.optString("status", "") }
+
+        val combined = listOf(score.trim(), timeOrOver.trim())
+            .filter { it.isNotEmpty() && it != "null" }
+            .joinToString(" ")
+
+        return combined.ifBlank { null }
     }
 
     private fun showOrUpdateOverlay(scoreText: String) {
@@ -128,12 +214,13 @@ class CornerScoreOverlayService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
             .setContentTitle("Score Overlay Active")
-            .setContentText("Running discreet corner score display")
+            .setContentText("Auto-updating corner score every 60s")
             .setOngoing(true)
             .build()
     }
 
     override fun onDestroy() {
+        stopPolling()
         removeOverlay()
         super.onDestroy()
     }
