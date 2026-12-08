@@ -114,9 +114,15 @@ class OverlayControlActivity : AppCompatActivity() {
         setContentView(root)
     }
 
-    private fun sendOverlayIntent(actionName: String) {
+        private fun sendOverlayIntent(actionName: String) {
+        val slug = when (selectedSport) {
+            TrackedSport.CRICKET -> "cricket"
+            TrackedSport.FOOTBALL -> "football"
+            TrackedSport.TENNIS -> "tennis"
+        }
         val intent = Intent(this, CornerScoreOverlayService::class.java).apply {
             action = actionName
+            putExtra(CornerScoreOverlayService.EXTRA_SPORT_SLUG, slug)
             putExtra(CornerScoreOverlayService.EXTRA_SCORE_TEXT, scores[selectedSport])
         }
         if (actionName == CornerScoreOverlayService.ACTION_START) {
@@ -124,5 +130,5 @@ class OverlayControlActivity : AppCompatActivity() {
         } else {
             startService(intent)
         }
-    }
-}
+        }
+        
