@@ -1,11 +1,16 @@
 package com.livescorestatus.app
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -13,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import okhttp3.CacheControl
 import okhttp3.OkHttpClient
@@ -27,10 +33,10 @@ import java.util.concurrent.TimeUnit
 
 class OverlayControlActivity : AppCompatActivity() {
 
-    enum class TrackedSport(val label: String, val isFootball: Boolean, val isCricket: Boolean, val isTennis: Boolean) {
-        FOOTBALL("Football", isFootball = true, isCricket = false, isTennis = false),
-        CRICKET("Cricket", isFootball = false, isCricket = true, isTennis = false),
-        TENNIS("Tennis", isFootball = false, isCricket = false, isTennis = true)
+    enum class TrackedSport(val label: String, val slug: String, val isFootball: Boolean, val isCricket: Boolean, val isTennis: Boolean) {
+        FOOTBALL("Football", "football", isFootball = true, isCricket = false, isTennis = false),
+        CRICKET("Cricket", "cricket", isFootball = false, isCricket = true, isTennis = false),
+        TENNIS("Tennis", "tennis", isFootball = false, isCricket = false, isTennis = true)
     }
 
     enum class MatchBucket { LIVE, UPCOMING }
@@ -40,7 +46,8 @@ class OverlayControlActivity : AppCompatActivity() {
         val title: String,
         val bucket: MatchBucket,
         val detailText: String,
-        val startEpochMs: Long
+        val startEpochMs: Long,
+        val apiUrl: String
     ) {
         val isLive: Boolean get() = bucket == MatchBucket.LIVE
         val badge: String get() = if (isLive) "LIVE" else "UPCOMING"
@@ -63,34 +70,39 @@ class OverlayControlActivity : AppCompatActivity() {
         .cache(null)
         .build()
 
-    private var isScreenActive = false
-    private val autoRefreshRunnable = object : Runnable {
-        override fun run() {
-            if (!isScreenActive) return
-            loadMatches(silentAuto = true)
-            mainHandler.postDelayed(this, 10_000L)
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildScreen())
+        requestNotificationPermissionIfNeeded()
+        promptIgnoreBatteryOptimizationOnce()
         refreshUi()
-        loadMatches(silentAuto = false)
+        loadMatches()
+    }
+        private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 201)
+            }
+        }
     }
 
-    override fun onResume() {
-        super.onResume()
-        isScreenActive = true
-        refreshUi()
-        mainHandler.removeCallbacks(autoRefreshRunnable)
-        mainHandler.postDelayed(autoRefreshRunnable, 10_000L)
-    }
+    private fun promptIgnoreBatteryOptimizationOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val prefs = getSharedPreferences(CornerScoreOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(CornerScoreOverlayService.KEY_BATTERY_PROMPTED, false)) return
 
-    override fun onPause() {
-        super.onPause()
-        isScreenActive = false
-        mainHandler.removeCallbacks(autoRefreshRunnable)
+        prefs.edit().putBoolean(CornerScoreOverlayService.KEY_BATTERY_PROMPTED, true).apply()
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            }
+        } catch (ex: Exception) {
+            Log.w("LiveScoreStatus", "Battery opt prompt skipped: ${ex.message}")
+        }
     }
 
     private fun buildScreen(): View {
@@ -107,7 +119,7 @@ class OverlayControlActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Background 10s service polling • Tap to select"
+            text = "Service polls every 10s in background • Tap match to lock"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 6, 0, 20)
@@ -127,7 +139,7 @@ class OverlayControlActivity : AppCompatActivity() {
                     selectedSport = sport
                     selectedMatch = null
                     refreshUi()
-                    loadMatches(silentAuto = false)
+                    loadMatches()
                 }
             }
             sportRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
@@ -136,7 +148,7 @@ class OverlayControlActivity : AppCompatActivity() {
         sportButtons = btnMap
         root.addView(sportRow)
 
-        root.addView(makeActionButton("Refresh Matches") { loadMatches(silentAuto = false) })
+        root.addView(makeActionButton("Refresh Matches") { loadMatches() })
 
         statusText = TextView(this).apply {
             textSize = 13f
@@ -171,7 +183,8 @@ class OverlayControlActivity : AppCompatActivity() {
         })
         return scroll
     }
-        private fun buildUrlsForSport(sport: TrackedSport): List<String> {
+
+    private fun buildUrlsForSport(sport: TrackedSport): List<String> {
         val ts = System.currentTimeMillis()
         return when (sport) {
             TrackedSport.FOOTBALL -> listOf(
@@ -189,11 +202,9 @@ class OverlayControlActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadMatches(silentAuto: Boolean) {
+    private fun loadMatches() {
         val sportAtRequest = selectedSport
-        if (!silentAuto) {
-            statusText.text = "Sport: ${sportAtRequest.label} | Syncing..."
-        }
+        statusText.text = "Sport: ${sportAtRequest.label} | Syncing..."
 
         Thread {
             val urls = buildUrlsForSport(sportAtRequest)
@@ -214,7 +225,7 @@ class OverlayControlActivity : AppCompatActivity() {
                         val body = resp.body?.string().orEmpty()
                         if (resp.isSuccessful && resp.code != 429 && body.isNotBlank()) {
                             anySuccess = true
-                            merged.addAll(parseEspnPayload(body, sportAtRequest))
+                            merged.addAll(parseEspnPayload(body, sportAtRequest, url))
                         }
                     }
                 } catch (ex: Exception) {
@@ -244,7 +255,7 @@ class OverlayControlActivity : AppCompatActivity() {
                     selectedMatch = existing ?: liveSorted.firstOrNull() ?: upcomingSorted.firstOrNull() ?: lastKnownGoodMatch
                     if (selectedMatch != null) {
                         lastKnownGoodMatch = selectedMatch
-                        sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
+                        persistMatchAndNotifyService(selectedMatch!!, actionOnlyUpdate = true)
                     }
                 } else {
                     if (selectedMatch == null && lastKnownGoodMatch != null) selectedMatch = lastKnownGoodMatch
@@ -255,8 +266,7 @@ class OverlayControlActivity : AppCompatActivity() {
             }
         }.start()
     }
-
-    private fun parseIsoToEpochMs(rawDate: String): Long {
+        private fun parseIsoToEpochMs(rawDate: String): Long {
         if (rawDate.isBlank()) return 0L
         for (p in listOf("yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mmX", "yyyy-MM-dd'T'HH:mm:ssX")) {
             try {
@@ -285,7 +295,7 @@ class OverlayControlActivity : AppCompatActivity() {
         ).firstOrNull { !it.isNullOrBlank() && !it.equals("null", ignoreCase = true) }?.trim().orEmpty().ifBlank { fallback }
     }
 
-    private fun parseEspnPayload(rawJson: String, sport: TrackedSport): List<MatchOption> {
+    private fun parseEspnPayload(rawJson: String, sport: TrackedSport, sourceUrl: String): List<MatchOption> {
         val root = JSONObject(rawJson.trim())
         val baseEvents = root.optJSONArray("events") ?: root.optJSONArray("scores") ?: JSONArray()
         val items = mutableListOf<Triple<String, JSONObject, Long>>()
@@ -353,11 +363,21 @@ class OverlayControlActivity : AppCompatActivity() {
                 formatStartTime(startMs)
             }
 
-            out.add(MatchOption(key = key, title = "$p0 vs $p1", bucket = bucket, detailText = detailText, startEpochMs = startMs))
+            out.add(
+                MatchOption(
+                    key = key,
+                    title = "$p0 vs $p1",
+                    bucket = bucket,
+                    detailText = detailText,
+                    startEpochMs = startMs,
+                    apiUrl = sourceUrl
+                )
+            )
         }
         return out.distinctBy { it.key }
     }
-        private fun addSectionHeader(title: String, accentHex: String) {
+
+    private fun addSectionHeader(title: String, accentHex: String) {
         matchListContainer.addView(TextView(this).apply {
             text = title
             textSize = 13f
@@ -389,7 +409,7 @@ class OverlayControlActivity : AppCompatActivity() {
                 lastKnownGoodMatch = match
                 renderMatchList()
                 refreshUi()
-                sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
+                persistMatchAndNotifyService(match, actionOnlyUpdate = true)
             }
         })
     }
@@ -400,7 +420,7 @@ class OverlayControlActivity : AppCompatActivity() {
         addSectionHeader("LIVE ACTIVE MATCHES (${liveMatches.size})", "#FDE68A")
         if (liveMatches.isEmpty()) {
             matchListContainer.addView(TextView(this).apply {
-                text = "No live matches right now (10s background service active)."
+                text = "No live matches right now."
                 textSize = 13f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(4, 2, 0, 10)
@@ -453,17 +473,38 @@ class OverlayControlActivity : AppCompatActivity() {
         statusText.text = "Sport: ${selectedSport.label} | Sync: $lastSyncLabel | Live: ${liveMatches.size} | Up: ${upcomingMatches.size} | Overlay: $permLabel\nSelected: $summary"
     }
 
-    private fun sendOverlayIntent(actionName: String) {
+    private fun persistMatchAndNotifyService(match: MatchOption?, actionOnlyUpdate: Boolean) {
+        val prefs = getSharedPreferences(CornerScoreOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(CornerScoreOverlayService.KEY_SPORT_SLUG, selectedSport.slug)
+            .putString(CornerScoreOverlayService.KEY_MATCH_ID, match?.key ?: "")
+            .putString(CornerScoreOverlayService.KEY_SCORE_TEXT, match?.overlayValue ?: "LIVE")
+            .putString(CornerScoreOverlayService.KEY_API_URL, match?.apiUrl ?: "")
+            .apply()
+
         val intent = Intent(this, CornerScoreOverlayService::class.java).apply {
-            action = actionName
-            putExtra(CornerScoreOverlayService.EXTRA_SPORT_SLUG, selectedSport.name.lowercase(Locale.US))
-            putExtra(CornerScoreOverlayService.EXTRA_MATCH_KEY, selectedMatch?.key ?: "")
-            putExtra(CornerScoreOverlayService.EXTRA_SCORE_TEXT, selectedMatch?.overlayValue ?: "")
+            action = if (actionOnlyUpdate) CornerScoreOverlayService.ACTION_UPDATE else CornerScoreOverlayService.ACTION_START
+            putExtra(CornerScoreOverlayService.EXTRA_SPORT_SLUG, selectedSport.slug)
+            putExtra(CornerScoreOverlayService.EXTRA_MATCH_KEY, match?.key ?: "")
+            putExtra(CornerScoreOverlayService.EXTRA_SCORE_TEXT, match?.overlayValue ?: "LIVE")
+            putExtra(CornerScoreOverlayService.EXTRA_API_URL, match?.apiUrl ?: "")
         }
-        if (actionName == CornerScoreOverlayService.ACTION_START) {
-            ContextCompat.startForegroundService(this, intent)
-        } else {
+        if (actionOnlyUpdate) {
             startService(intent)
+        } else {
+            ContextCompat.startForegroundService(this, intent)
         }
+    }
+
+    private fun sendOverlayIntent(actionName: String) {
+        if (actionName == CornerScoreOverlayService.ACTION_STOP) {
+            val stopIntent = Intent(this, CornerScoreOverlayService::class.java).apply {
+                action = CornerScoreOverlayService.ACTION_STOP
+            }
+            startService(stopIntent)
+            return
+        }
+        val useStart = actionName == CornerScoreOverlayService.ACTION_START
+        persistMatchAndNotifyService(selectedMatch ?: lastKnownGoodMatch, actionOnlyUpdate = !useStart)
     }
 }
