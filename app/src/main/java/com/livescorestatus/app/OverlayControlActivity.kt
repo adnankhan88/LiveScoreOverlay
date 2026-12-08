@@ -21,22 +21,25 @@ import java.util.concurrent.TimeUnit
 
 class OverlayControlActivity : AppCompatActivity() {
 
-    enum class TrackedSport(val label: String, val slug: String, val sampleScore: String) {
-        CRICKET("Cricket", "cricket", "184/4 (18.2)"),
-        FOOTBALL("Football", "football", "2-1 67'"),
-        TENNIS("Tennis", "tennis", "6-4 3-5")
+    enum class TrackedSport(val label: String, val slug: String) {
+        CRICKET("Cricket", "cricket"),
+        FOOTBALL("Football", "football"),
+        TENNIS("Tennis", "tennis")
     }
 
-    data class MatchOption(val key: String, val title: String, val scorePreview: String)
+    data class MatchOption(
+        val key: String,
+        val title: String,
+        val tag: String,
+        val scoreText: String
+    ) {
+        val overlayValue: String
+            get() = if (scoreText.isNotBlank()) "$scoreText $tag" else tag
+    }
 
     private var selectedSport = TrackedSport.FOOTBALL
     private var selectedMatch: MatchOption? = null
     private val matchList = mutableListOf<MatchOption>()
-    private val scores = mutableMapOf(
-        TrackedSport.CRICKET to TrackedSport.CRICKET.sampleScore,
-        TrackedSport.FOOTBALL to TrackedSport.FOOTBALL.sampleScore,
-        TrackedSport.TENNIS to TrackedSport.TENNIS.sampleScore
-    )
 
     private lateinit var statusText: TextView
     private lateinit var matchListContainer: LinearLayout
@@ -55,7 +58,8 @@ class OverlayControlActivity : AppCompatActivity() {
         super.onResume()
         refreshUi()
     }
-        private fun buildScreen(): View {
+
+    private fun buildScreen(): View {
         val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B0F14")) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -69,15 +73,15 @@ class OverlayControlActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Pick sport & match for discreet bottom-right score"
+            text = "Tap match -> Start Corner Overlay"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 8, 0, 24)
+            setPadding(0, 8, 0, 22)
         })
 
         val sportRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 20)
+            setPadding(0, 0, 0, 18)
         }
         val btnMap = mutableMapOf<TrackedSport, TextView>()
         for (sport in TrackedSport.entries) {
@@ -90,7 +94,6 @@ class OverlayControlActivity : AppCompatActivity() {
                     selectedMatch = null
                     refreshUi()
                     loadMatchesForSelectedSport()
-                    sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
                 }
             }
             sportRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
@@ -99,25 +102,18 @@ class OverlayControlActivity : AppCompatActivity() {
         sportButtons = btnMap
         root.addView(sportRow)
 
-        root.addView(makeActionButton("Load Matches List") { loadMatchesForSelectedSport() })
+        root.addView(makeActionButton("Refresh Matches") { loadMatchesForSelectedSport() })
 
         statusText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 4, 0, 18)
+            setPadding(0, 4, 0, 16)
         }
         root.addView(statusText)
 
-        root.addView(TextView(this).apply {
-            text = "Tap a match below to select:"
-            textSize = 14f
-            setTextColor(Color.parseColor("#A7F3D0"))
-            setPadding(0, 0, 0, 12)
-        })
-
         matchListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 20)
         }
         root.addView(matchListContainer)
 
@@ -140,17 +136,17 @@ class OverlayControlActivity : AppCompatActivity() {
             refreshUi()
         })
         return scroll
-        }
-            private fun loadMatchesForSelectedSport() {
+    }
+        private fun loadMatchesForSelectedSport() {
         val sportAtRequest = selectedSport
-        statusText.text = "Sport: ${sportAtRequest.label} | Loading matches..."
+        statusText.text = "Sport: ${sportAtRequest.label} | Loading..."
         Thread {
-            val url = "https://sportscore.com/api/widget/matches/?sport=${sportAtRequest.slug}&limit=20"
+            val url = "https://sportscore.com/api/widget/matches/?sport=${sportAtRequest.slug}&limit=30"
             val parsed = try {
                 val req = Request.Builder().url(url).header("Accept", "application/json").build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) emptyList()
-                    else parseMatches(resp.body?.string().orEmpty(), sportAtRequest.sampleScore)
+                    else parseMatches(resp.body?.string().orEmpty())
                 }
             } catch (_: Exception) {
                 emptyList()
@@ -159,6 +155,9 @@ class OverlayControlActivity : AppCompatActivity() {
                 if (selectedSport != sportAtRequest) return@post
                 matchList.clear()
                 matchList.addAll(parsed)
+                if (selectedMatch == null && matchList.isNotEmpty()) {
+                    selectedMatch = matchList.firstOrNull { it.tag == "LIVE" } ?: matchList.first()
+                }
                 renderMatchList()
                 refreshUi()
             }
@@ -192,7 +191,22 @@ class OverlayControlActivity : AppCompatActivity() {
         return if (direct.isNotEmpty() && direct != "null") direct else ""
     }
 
-    private fun parseMatches(rawJson: String, fallbackScore: String): List<MatchOption> {
+    private fun detectStatusTag(obj: JSONObject): String {
+        val raw = listOf(
+            obj.optString("status", ""),
+            obj.optString("state", ""),
+            obj.optString("match_status", ""),
+            obj.optString("minute", "")
+        ).joinToString(" ").lowercase()
+
+        return when {
+            raw.contains("live") || raw.contains("inprogress") || raw.contains("in_progress") || raw.contains("1st") || raw.contains("2nd") || raw.contains("ht") -> "LIVE"
+            raw.contains("finished") || raw.contains("ended") || raw.contains("ft") || raw.contains("completed") -> "FT"
+            else -> "UPCOMING"
+        }
+    }
+
+    private fun parseMatches(rawJson: String): List<MatchOption> {
         if (rawJson.isBlank()) return emptyList()
         val trimmed = rawJson.trim()
         val arr: JSONArray = if (trimmed.startsWith("[")) JSONArray(trimmed)
@@ -209,26 +223,32 @@ class OverlayControlActivity : AppCompatActivity() {
 
             val scoreObj = obj.optJSONObject("score")
             val directScore = obj.optString("score", "").ifBlank { obj.optString("result", "") }.trim()
-            val scoreText = when {
+            val scoreRaw = when {
                 directScore.isNotEmpty() && directScore != "null" && !looksLikeTimestamp(directScore) -> directScore
                 scoreObj != null -> {
                     val h = scoreObj.opt("home")?.toString()?.trim().orEmpty()
                     val a = scoreObj.opt("away")?.toString()?.trim().orEmpty()
-                    if (h.isNotEmpty() && a.isNotEmpty() && h != "null" && a != "null") "$h-$a" else fallbackScore
+                    if (h.isNotEmpty() && a.isNotEmpty() && h != "null" && a != "null") "$h-$a" else ""
                 }
-                else -> fallbackScore
+                else -> ""
             }
+            val minOrOver = listOf(obj.optString("minute", ""), obj.optString("overs", ""))
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && it != "null" && !looksLikeTimestamp(it) }
+                .orEmpty()
+            val scoreText = listOf(scoreRaw, minOrOver).filter { it.isNotEmpty() }.joinToString(" ")
+            val tag = detectStatusTag(obj)
             val idVal = obj.opt("id")?.toString()?.trim().orEmpty()
             val key = if (idVal.isNotEmpty() && idVal != "null") idVal else title
-            out.add(MatchOption(key = key, title = title, scorePreview = scoreText))
+            out.add(MatchOption(key = key, title = title, tag = tag, scoreText = scoreText))
         }
-        return out
+        return out.sortedBy { if (it.tag == "LIVE") 0 else if (it.tag == "FT") 1 else 2 }
     }
         private fun renderMatchList() {
         matchListContainer.removeAllViews()
         if (matchList.isEmpty()) {
             matchListContainer.addView(TextView(this).apply {
-                text = "No matches returned right now. Tap 'Load Matches List' to retry."
+                text = "No matches returned right now. Tap 'Refresh Matches'."
                 textSize = 13f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(0, 6, 0, 12)
@@ -238,10 +258,17 @@ class OverlayControlActivity : AppCompatActivity() {
 
         for (match in matchList) {
             val isPicked = selectedMatch?.key == match.key
+            val detail = if (match.scoreText.isNotBlank()) match.scoreText else "No score"
             matchListContainer.addView(TextView(this).apply {
-                text = "${match.title}  (${match.scorePreview})"
+                text = "[${match.tag}] ${match.title} — $detail"
                 textSize = 14f
-                setTextColor(if (isPicked) Color.parseColor("#A7F3D0") else Color.WHITE)
+                setTextColor(
+                    when {
+                        isPicked -> Color.parseColor("#A7F3D0")
+                        match.tag == "LIVE" -> Color.parseColor("#FDE68A")
+                        else -> Color.WHITE
+                    }
+                )
                 setBackgroundColor(if (isPicked) Color.parseColor("#1E293B") else Color.parseColor("#111827"))
                 setPadding(28, 20, 28, 20)
                 layoutParams = LinearLayout.LayoutParams(
@@ -250,7 +277,6 @@ class OverlayControlActivity : AppCompatActivity() {
                 ).apply { bottomMargin = 12 }
                 setOnClickListener {
                     selectedMatch = match
-                    scores[selectedSport] = match.scorePreview
                     renderMatchList()
                     refreshUi()
                     sendOverlayIntent(CornerScoreOverlayService.ACTION_UPDATE)
@@ -281,9 +307,13 @@ class OverlayControlActivity : AppCompatActivity() {
             btn.setTextColor(if (active) Color.parseColor("#A7F3D0") else Color.parseColor("#94A3B8"))
         }
         val permLabel = if (Settings.canDrawOverlays(this)) "Granted" else "Needed"
-        val pickedLabel = selectedMatch?.title ?: "First match"
-        val currentScore = selectedMatch?.scorePreview ?: (scores[selectedSport] ?: "")
-        statusText.text = "Sport: ${selectedSport.label} | Overlay: $permLabel\nMatch: $pickedLabel | Score: $currentScore"
+        val picked = selectedMatch
+        val summary = if (picked != null) {
+            "[${picked.tag}] ${picked.title} (${picked.scoreText.ifBlank { "No score" }})"
+        } else {
+            "None"
+        }
+        statusText.text = "Sport: ${selectedSport.label} | Overlay: $permLabel\nSelected: $summary"
     }
 
     private fun sendOverlayIntent(actionName: String) {
@@ -291,7 +321,7 @@ class OverlayControlActivity : AppCompatActivity() {
             action = actionName
             putExtra(CornerScoreOverlayService.EXTRA_SPORT_SLUG, selectedSport.slug)
             putExtra(CornerScoreOverlayService.EXTRA_MATCH_KEY, selectedMatch?.key ?: "")
-            putExtra(CornerScoreOverlayService.EXTRA_SCORE_TEXT, selectedMatch?.scorePreview ?: scores[selectedSport])
+            putExtra(CornerScoreOverlayService.EXTRA_SCORE_TEXT, selectedMatch?.overlayValue ?: "")
         }
         if (actionName == CornerScoreOverlayService.ACTION_START) {
             ContextCompat.startForegroundService(this, intent)
