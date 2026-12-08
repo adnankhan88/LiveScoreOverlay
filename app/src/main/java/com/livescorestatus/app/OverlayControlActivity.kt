@@ -30,15 +30,16 @@ class OverlayControlActivity : AppCompatActivity() {
     data class MatchOption(
         val key: String,
         val title: String,
+        val isLive: Boolean,
         val scoreText: String
     ) {
-        val overlayValue: String
-            get() = if (scoreText.isNotBlank()) scoreText else "LIVE"
+        val badge: String get() = if (isLive) "LIVE" else "MATCH"
+        val overlayValue: String get() = if (scoreText.isNotBlank()) scoreText else badge
     }
 
     private var selectedSport = TrackedSport.FOOTBALL
     private var selectedMatch: MatchOption? = null
-    private val liveMatchList = mutableListOf<MatchOption>()
+    private val matchList = mutableListOf<MatchOption>()
 
     private lateinit var statusText: TextView
     private lateinit var matchListContainer: LinearLayout
@@ -50,7 +51,7 @@ class OverlayControlActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(buildScreen())
         refreshUi()
-        loadLiveMatches()
+        loadMatches()
     }
 
     override fun onResume() {
@@ -72,7 +73,7 @@ class OverlayControlActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Live matches only -> Tap match -> Start Overlay"
+            text = "Tap any match -> Start Corner Overlay"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, 8, 0, 22)
@@ -92,7 +93,7 @@ class OverlayControlActivity : AppCompatActivity() {
                     selectedSport = sport
                     selectedMatch = null
                     refreshUi()
-                    loadLiveMatches()
+                    loadMatches()
                 }
             }
             sportRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 12 })
@@ -101,7 +102,7 @@ class OverlayControlActivity : AppCompatActivity() {
         sportButtons = btnMap
         root.addView(sportRow)
 
-        root.addView(makeActionButton("Refresh Live Matches") { loadLiveMatches() })
+        root.addView(makeActionButton("Refresh Matches") { loadMatches() })
 
         statusText = TextView(this).apply {
             textSize = 14f
@@ -136,29 +137,29 @@ class OverlayControlActivity : AppCompatActivity() {
         })
         return scroll
     }
-        private fun loadLiveMatches() {
+        private fun loadMatches() {
         val sportAtRequest = selectedSport
-        statusText.text = "Sport: ${sportAtRequest.label} | Syncing live matches..."
+        statusText.text = "Sport: ${sportAtRequest.label} | Loading matches..."
         Thread {
             val url = "https://sportscore.com/api/widget/matches/?sport=${sportAtRequest.slug}&limit=50"
             val parsed = try {
                 val req = Request.Builder().url(url).header("Accept", "application/json").build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) emptyList()
-                    else parseLiveMatches(resp.body?.string().orEmpty())
+                    else parseMatches(resp.body?.string().orEmpty())
                 }
             } catch (_: Exception) {
                 emptyList()
             }
             mainHandler.post {
                 if (selectedSport != sportAtRequest) return@post
-                liveMatchList.clear()
-                liveMatchList.addAll(parsed)
-                if (selectedMatch != null && liveMatchList.none { it.key == selectedMatch?.key }) {
+                matchList.clear()
+                matchList.addAll(parsed)
+                if (selectedMatch != null && matchList.none { it.key == selectedMatch?.key }) {
                     selectedMatch = null
                 }
-                if (selectedMatch == null && liveMatchList.isNotEmpty()) {
-                    selectedMatch = liveMatchList.first()
+                if (selectedMatch == null && matchList.isNotEmpty()) {
+                    selectedMatch = matchList.first()
                 }
                 renderMatchList()
                 refreshUi()
@@ -194,7 +195,9 @@ class OverlayControlActivity : AppCompatActivity() {
     }
 
     private fun isMatchLive(obj: JSONObject): Boolean {
-        if (obj.optBoolean("is_live", false) || obj.optBoolean("live", false)) return true
+        if (obj.optBoolean("is_live", false) || obj.optBoolean("live", false) || obj.optBoolean("active", false)) {
+            return true
+        }
         val statusStr = listOf(
             obj.optString("status", ""),
             obj.optString("state", ""),
@@ -203,18 +206,18 @@ class OverlayControlActivity : AppCompatActivity() {
         ).joinToString(" ").lowercase().trim()
 
         if (statusStr.contains("finished") || statusStr.contains("ended") || statusStr.contains("ft") ||
-            statusStr.contains("full time") || statusStr.contains("completed") || statusStr.contains("upcoming") ||
-            statusStr.contains("not_started") || statusStr.contains("not started") || statusStr.contains("scheduled")
+            statusStr.contains("full time") || statusStr.contains("completed")
         ) {
             return false
         }
 
         val minStr = obj.optString("minute", "").trim()
-        val hasLiveMinute = minStr.isNotEmpty() && minStr != "null" && !looksLikeTimestamp(minStr) &&
-            !minStr.equals("ft", ignoreCase = true)
+        val hasLiveMinute = minStr.isNotEmpty() && minStr != "null" && !looksLikeTimestamp(minStr)
 
         return hasLiveMinute ||
+            statusStr.contains("active") ||
             statusStr.contains("live") ||
+            statusStr.contains("started") ||
             statusStr.contains("inprogress") ||
             statusStr.contains("in_progress") ||
             statusStr.contains("in play") ||
@@ -226,7 +229,7 @@ class OverlayControlActivity : AppCompatActivity() {
             statusStr.contains("innings")
     }
 
-    private fun parseLiveMatches(rawJson: String): List<MatchOption> {
+    private fun parseMatches(rawJson: String): List<MatchOption> {
         if (rawJson.isBlank()) return emptyList()
         val trimmed = rawJson.trim()
         val arr: JSONArray = if (trimmed.startsWith("[")) JSONArray(trimmed)
@@ -235,8 +238,6 @@ class OverlayControlActivity : AppCompatActivity() {
         val out = mutableListOf<MatchOption>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            if (!isMatchLive(obj)) continue
-
             val home = extractTeamName(obj, "home_team", "home").ifEmpty { extractTeamName(obj, "team1", "team_1") }
             val away = extractTeamName(obj, "away_team", "away").ifEmpty { extractTeamName(obj, "team2", "team_2") }
             val title = listOf(home, away).filter { it.isNotEmpty() }.joinToString(" vs ")
@@ -261,15 +262,15 @@ class OverlayControlActivity : AppCompatActivity() {
             val scoreText = listOf(scoreRaw, minOrOver).filter { it.isNotEmpty() }.joinToString(" ")
             val idVal = obj.opt("id")?.toString()?.trim().orEmpty()
             val key = if (idVal.isNotEmpty() && idVal != "null") idVal else title
-            out.add(MatchOption(key = key, title = title, scoreText = scoreText))
+            out.add(MatchOption(key = key, title = title, isLive = isMatchLive(obj), scoreText = scoreText))
         }
-        return out
+        return out.sortedByDescending { it.isLive }
     }
         private fun renderMatchList() {
         matchListContainer.removeAllViews()
-        if (liveMatchList.isEmpty()) {
+        if (matchList.isEmpty()) {
             matchListContainer.addView(TextView(this).apply {
-                text = "No live matches right now. Tap 'Refresh Live Matches'."
+                text = "No matches returned right now. Tap 'Refresh Matches'."
                 textSize = 13f
                 setTextColor(Color.parseColor("#94A3B8"))
                 setPadding(0, 6, 0, 12)
@@ -277,13 +278,19 @@ class OverlayControlActivity : AppCompatActivity() {
             return
         }
 
-        for (match in liveMatchList) {
+        for (match in matchList) {
             val isPicked = selectedMatch?.key == match.key
-            val detail = if (match.scoreText.isNotBlank()) match.scoreText else "LIVE"
+            val detail = if (match.scoreText.isNotBlank()) match.scoreText else match.badge
             matchListContainer.addView(TextView(this).apply {
-                text = "[LIVE] ${match.title} — $detail"
+                text = "[${match.badge}] ${match.title} — $detail"
                 textSize = 14f
-                setTextColor(if (isPicked) Color.parseColor("#A7F3D0") else Color.parseColor("#FDE68A"))
+                setTextColor(
+                    when {
+                        isPicked -> Color.parseColor("#A7F3D0")
+                        match.isLive -> Color.parseColor("#FDE68A")
+                        else -> Color.WHITE
+                    }
+                )
                 setBackgroundColor(if (isPicked) Color.parseColor("#1E293B") else Color.parseColor("#111827"))
                 setPadding(28, 20, 28, 20)
                 layoutParams = LinearLayout.LayoutParams(
@@ -324,7 +331,7 @@ class OverlayControlActivity : AppCompatActivity() {
         val permLabel = if (Settings.canDrawOverlays(this)) "Granted" else "Needed"
         val picked = selectedMatch
         val summary = if (picked != null) {
-            "[LIVE] ${picked.title} (${picked.scoreText.ifBlank { "LIVE" }})"
+            "[${picked.badge}] ${picked.title} (${picked.scoreText.ifBlank { picked.badge }})"
         } else {
             "None"
         }
