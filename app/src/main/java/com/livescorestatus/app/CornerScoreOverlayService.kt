@@ -33,12 +33,14 @@ class CornerScoreOverlayService : Service() {
         const val ACTION_STOP = "ACTION_STOP"
         const val EXTRA_SCORE_TEXT = "EXTRA_SCORE_TEXT"
         const val EXTRA_SPORT_SLUG = "EXTRA_SPORT_SLUG"
+        const val EXTRA_MATCH_KEY = "EXTRA_MATCH_KEY"
         private const val POLL_INTERVAL_MS = 60_000L
     }
 
     private lateinit var windowManager: WindowManager
     private var overlayView: TextView? = null
     private var activeSportSlug: String = "football"
+    private var selectedMatchKey: String = ""
     private var lastKnownScore: String = "2-1 67'"
 
     private val handler = Handler(Looper.getMainLooper())
@@ -49,7 +51,7 @@ class CornerScoreOverlayService : Service() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             Thread {
-                val fetched = fetchCompactScore(activeSportSlug)
+                val fetched = fetchCompactScore(activeSportSlug, selectedMatchKey)
                 handler.post {
                     if (!fetched.isNullOrBlank()) {
                         lastKnownScore = fetched
@@ -78,6 +80,7 @@ class CornerScoreOverlayService : Service() {
             }
             ACTION_UPDATE -> {
                 intent.getStringExtra(EXTRA_SPORT_SLUG)?.let { activeSportSlug = it }
+                selectedMatchKey = intent.getStringExtra(EXTRA_MATCH_KEY).orEmpty()
                 intent.getStringExtra(EXTRA_SCORE_TEXT)?.let {
                     if (it.isNotBlank()) {
                         lastKnownScore = it
@@ -93,6 +96,7 @@ class CornerScoreOverlayService : Service() {
                     return START_NOT_STICKY
                 }
                 intent?.getStringExtra(EXTRA_SPORT_SLUG)?.let { activeSportSlug = it }
+                selectedMatchKey = intent?.getStringExtra(EXTRA_MATCH_KEY).orEmpty()
                 intent?.getStringExtra(EXTRA_SCORE_TEXT)?.let {
                     if (it.isNotBlank()) lastKnownScore = it
                 }
@@ -113,41 +117,100 @@ class CornerScoreOverlayService : Service() {
         handler.removeCallbacks(pollRunnable)
     }
 
-    private fun fetchCompactScore(sportSlug: String): String? {
-        val url = "https://sportscore.com/api/widget/matches/?sport=$sportSlug&limit=10"
+    private fun fetchCompactScore(sportSlug: String, matchKey: String): String? {
+        val url = "https://sportscore.com/api/widget/matches/?sport=$sportSlug&limit=20"
         val request = Request.Builder().url(url).build()
         return try {
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return null
                 val raw = response.body?.string() ?: return null
-                extractBestScore(raw)
+                extractMatchScore(raw, matchKey)
             }
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun extractBestScore(rawJson: String): String? {
+    private fun looksLikeTimestamp(value: String): Boolean {
+        return (value.contains("T") && value.contains(":")) ||
+            value.startsWith("202") ||
+            value.contains("+00:00")
+    }
+
+    private fun buildMatchTitle(obj: JSONObject): String {
+        val home = obj.optJSONObject("home_team")?.optString("name", "")
+            ?.ifBlank { obj.optString("home", "") }
+            .orEmpty()
+        val away = obj.optJSONObject("away_team")?.optString("name", "")
+            ?.ifBlank { obj.optString("away", "") }
+            .orEmpty()
+        val combined = listOf(home.trim(), away.trim())
+            .filter { it.isNotEmpty() && it != "null" }
+            .joinToString(" vs ")
+        return combined.ifBlank { obj.optString("name", "").trim() }
+    }
+
+    private fun parseScorePart(obj: JSONObject): String {
+        val direct = obj.optString("score", "")
+            .ifBlank { obj.optString("result", "") }
+            .trim()
+        if (direct.isNotEmpty() && direct != "null" && !looksLikeTimestamp(direct)) {
+            return direct
+        }
+
+        val scoreObj = obj.optJSONObject("score")
+        if (scoreObj != null) {
+            val home = scoreObj.opt("home")?.toString()?.trim().orEmpty()
+            val away = scoreObj.opt("away")?.toString()?.trim().orEmpty()
+            if (home.isNotEmpty() && away.isNotEmpty() && home != "null" && away != "null") {
+                return "$home-$away"
+            }
+        }
+        return ""
+    }
+
+    private fun parseClockPart(obj: JSONObject): String {
+        val candidates = listOf(
+            obj.optString("minute", ""),
+            obj.optString("overs", ""),
+            obj.optString("clock", ""),
+            obj.optString("status", "")
+        )
+        for (raw in candidates) {
+            val cleaned = raw.trim()
+            if (cleaned.isNotEmpty() && cleaned != "null" && !looksLikeTimestamp(cleaned)) {
+                return cleaned
+            }
+        }
+        return ""
+    }
+
+    private fun extractMatchScore(rawJson: String, matchKey: String): String? {
         val root = JSONObject(rawJson)
         val matches: JSONArray = root.optJSONArray("matches")
             ?: root.optJSONArray("data")
             ?: return null
-        if (matches.length() == 0) return null
 
-        val first = matches.optJSONObject(0) ?: return null
-        val score = first.optString("score", "")
-            .ifBlank { first.optJSONObject("score")?.toString() ?: "" }
-            .ifBlank { first.optString("result", "") }
-        val timeOrOver = first.optString("time", "")
-            .ifBlank { first.optString("minute", "") }
-            .ifBlank { first.optString("overs", "") }
-            .ifBlank { first.optString("status", "") }
+        for (i in 0 until matches.length()) {
+            val item = matches.optJSONObject(i) ?: continue
+            val title = buildMatchTitle(item)
+            val idStr = item.opt("id")?.toString().orEmpty()
+            val matchesFilter = matchKey.isBlank() ||
+                (title.isNotEmpty() && title.equals(matchKey, ignoreCase = true)) ||
+                (idStr.isNotEmpty() && idStr == matchKey)
 
-        val combined = listOf(score.trim(), timeOrOver.trim())
-            .filter { it.isNotEmpty() && it != "null" }
-            .joinToString(" ")
+            if (!matchesFilter) continue
 
-        return combined.ifBlank { null }
+            val scorePart = parseScorePart(item)
+            val clockPart = parseClockPart(item)
+            val combined = listOf(scorePart, clockPart)
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            if (combined.isNotBlank()) {
+                return combined
+            }
+        }
+        return null
     }
 
     private fun showOrUpdateOverlay(scoreText: String) {
