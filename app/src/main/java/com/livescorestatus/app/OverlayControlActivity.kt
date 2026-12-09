@@ -33,7 +33,13 @@ import java.util.concurrent.TimeUnit
 
 class OverlayControlActivity : AppCompatActivity() {
 
-    enum class TrackedSport(val label: String, val slug: String, val isFootball: Boolean, val isCricket: Boolean, val isTennis: Boolean) {
+    enum class TrackedSport(
+        val label: String,
+        val slug: String,
+        val isFootball: Boolean,
+        val isCricket: Boolean,
+        val isTennis: Boolean
+    ) {
         FOOTBALL("Football", "football", isFootball = true, isCricket = false, isTennis = false),
         CRICKET("Cricket", "cricket", isFootball = false, isCricket = true, isTennis = false),
         TENNIS("Tennis", "tennis", isFootball = false, isCricket = false, isTennis = true)
@@ -78,7 +84,8 @@ class OverlayControlActivity : AppCompatActivity() {
         refreshUi()
         loadMatches()
     }
-        private fun requestNotificationPermissionIfNeeded() {
+
+    private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 201)
@@ -183,17 +190,20 @@ class OverlayControlActivity : AppCompatActivity() {
         })
         return scroll
     }
-
-    private fun buildUrlsForSport(sport: TrackedSport): List<String> {
+        private fun buildUrlsForSport(sport: TrackedSport): List<String> {
         val ts = System.currentTimeMillis()
         return when (sport) {
             TrackedSport.FOOTBALL -> listOf(
                 "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?limit=200&_t=$ts"
             )
-            TrackedSport.CRICKET -> listOf(
-                "https://site.api.espn.com/apis/site/v2/sports/cricket/scoreboard?limit=200&_t=$ts",
-                "https://site.api.espn.com/apis/site/v2/sports/cricket/score?_t=$ts"
-            )
+            TrackedSport.CRICKET -> buildList {
+                val cricKey = CornerScoreOverlayService.CRICAPI_KEY.trim()
+                if (cricKey.isNotEmpty() && cricKey != "YOUR_CRICAPI_KEY") {
+                    add("https://api.cricapi.com/v1/currentMatches?apikey=$cricKey&offset=0")
+                }
+                add("https://site.api.espn.com/apis/site/v2/sports/cricket/scoreboard?limit=200&_t=$ts")
+                add("https://site.api.espn.com/apis/site/v2/sports/cricket/score?_t=$ts")
+            }
             TrackedSport.TENNIS -> listOf(
                 "https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard?limit=200&_t=$ts",
                 "https://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard?limit=200&_t=$ts",
@@ -266,6 +276,70 @@ class OverlayControlActivity : AppCompatActivity() {
             }
         }.start()
     }
+
+    private fun parseCricApiPayload(rawJson: String, sourceUrl: String): List<MatchOption> {
+        val root = JSONObject(rawJson.trim())
+        val dataArr = root.optJSONArray("data") ?: return emptyList()
+        val out = mutableListOf<MatchOption>()
+
+        for (i in 0 until dataArr.length()) {
+            val mObj = dataArr.optJSONObject(i) ?: continue
+            val ended = mObj.optBoolean("matchEnded", false)
+            if (ended) continue
+
+            val started = mObj.optBoolean("matchStarted", false)
+            val statusStr = mObj.optString("status", "").trim()
+            val statusLower = statusStr.lowercase(Locale.US)
+            val isUpcoming = !started ||
+                statusLower.contains("not started") ||
+                statusLower.contains("scheduled") ||
+                statusLower.contains("upcoming") ||
+                statusLower.contains("match starts")
+
+            val bucket = if (isUpcoming) MatchBucket.UPCOMING else MatchBucket.LIVE
+            val id = mObj.optString("id", "").trim().ifBlank { "cricapi-$i" }
+            val title = mObj.optString("name", "").trim().ifBlank {
+                val teams = mObj.optJSONArray("teams")
+                val t0 = teams?.optString(0)?.trim().orEmpty().ifBlank { "T1" }
+                val t1 = teams?.optString(1)?.trim().orEmpty().ifBlank { "T2" }
+                "$t0 vs$t1"
+            }
+
+            val startMs = parseIsoToEpochMs(mObj.optString("dateTimeGMT", "").ifBlank { mObj.optString("date", "") })
+            val detailText = if (bucket == MatchBucket.LIVE) {
+                val scoreArr = mObj.optJSONArray("score")
+                val innList = mutableListOf<String>()
+                if (scoreArr != null) {
+                    for (s in 0 until scoreArr.length()) {
+                        val sObj = scoreArr.optJSONObject(s) ?: continue
+                        val r = sObj.opt("r")?.toString()?.trim().orEmpty()
+                        val w = sObj.opt("w")?.toString()?.trim().orEmpty()
+                        val o = sObj.opt("o")?.toString()?.trim().orEmpty()
+                        if (r.isNotEmpty() || w.isNotEmpty()) {
+                            val rw = if (w.isNotEmpty()) "$r/$w" else r
+                            innList.add(if (o.isNotEmpty()) "$rw ($o)" else rw)
+                        }
+                    }
+                }
+                val base = if (innList.isNotEmpty()) innList.takeLast(2).joinToString(" • ") else "LIVE"
+                if (statusStr.isNotEmpty() && !base.contains(statusStr, ignoreCase = true)) "$base • $statusStr" else base
+            } else {
+                formatStartTime(startMs)
+            }
+
+            out.add(
+                MatchOption(
+                    key = id,
+                    title = title,
+                    bucket = bucket,
+                    detailText = detailText,
+                    startEpochMs = startMs,
+                    apiUrl = sourceUrl
+                )
+            )
+        }
+        return out
+    }
         private fun parseIsoToEpochMs(rawDate: String): Long {
         if (rawDate.isBlank()) return 0L
         for (p in listOf("yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mmX", "yyyy-MM-dd'T'HH:mm:ssX")) {
@@ -296,7 +370,15 @@ class OverlayControlActivity : AppCompatActivity() {
     }
 
     private fun parseEspnPayload(rawJson: String, sport: TrackedSport, sourceUrl: String): List<MatchOption> {
-        val root = JSONObject(rawJson.trim())
+        val trimmed = rawJson.trim()
+        if (sport.isCricket && trimmed.startsWith("{")) {
+            val maybeObj = JSONObject(trimmed)
+            if (maybeObj.optJSONArray("data") != null && maybeObj.optJSONArray("events") == null) {
+                return parseCricApiPayload(trimmed, sourceUrl)
+            }
+        }
+
+        val root = JSONObject(trimmed)
         val baseEvents = root.optJSONArray("events") ?: root.optJSONArray("scores") ?: JSONArray()
         val items = mutableListOf<Triple<String, JSONObject, Long>>()
 
@@ -376,8 +458,7 @@ class OverlayControlActivity : AppCompatActivity() {
         }
         return out.distinctBy { it.key }
     }
-
-    private fun addSectionHeader(title: String, accentHex: String) {
+        private fun addSectionHeader(title: String, accentHex: String) {
         matchListContainer.addView(TextView(this).apply {
             text = title
             textSize = 13f
