@@ -8,7 +8,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -47,6 +46,8 @@ class CornerScoreOverlayService : Service() {
         const val KEY_SCORE_TEXT = "pref_score_text"
         const val KEY_API_URL = "pref_api_url"
         const val KEY_BATTERY_PROMPTED = "pref_battery_prompted"
+
+        const val CRICAPI_KEY = "YOUR_CRICAPI_KEY"
 
         private const val CHANNEL_ID = "live_score_overlay_channel"
         private const val NOTIFICATION_ID = 1042
@@ -100,7 +101,7 @@ class CornerScoreOverlayService : Service() {
                 stopServiceAndCleanup()
                 return START_NOT_STICKY
             }
-            ACTION_UPDATE -> {
+            ACTION_UPDATE, null -> {
                 applyIntentAndSave(intent)
                 startForeground(NOTIFICATION_ID, buildNotification())
                 if (Settings.canDrawOverlays(this)) {
@@ -124,7 +125,8 @@ class CornerScoreOverlayService : Service() {
             }
         }
     }
-        private fun loadSavedMatchState() {
+
+    private fun loadSavedMatchState() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         currentSportSlug = prefs.getString(KEY_SPORT_SLUG, "football") ?: "football"
         currentMatchId = prefs.getString(KEY_MATCH_ID, "") ?: ""
@@ -186,13 +188,20 @@ class CornerScoreOverlayService : Service() {
         mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
     }
 
+    private fun cricApiUrl(): String? {
+        val cleanKey = CRICAPI_KEY.trim()
+        if (cleanKey.isEmpty() || cleanKey == "YOUR_CRICAPI_KEY") return null
+        return "https://api.cricapi.com/v1/currentMatches?apikey=$cleanKey&offset=0"
+    }
+
     private fun defaultEndpointsForSport(slug: String): List<String> {
         val ts = System.currentTimeMillis()
         return when (slug) {
-            "cricket" -> listOf(
-                "https://site.api.espn.com/apis/site/v2/sports/cricket/scoreboard?limit=200&_t=$ts",
-                "https://site.api.espn.com/apis/site/v2/sports/cricket/score?_t=$ts"
-            )
+            "cricket" -> buildList {
+                cricApiUrl()?.let { add(it) }
+                add("https://site.api.espn.com/apis/site/v2/sports/cricket/scoreboard?limit=200&_t=$ts")
+                add("https://site.api.espn.com/apis/site/v2/sports/cricket/score?_t=$ts")
+            }
             "tennis" -> listOf(
                 "https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard?limit=200&_t=$ts",
                 "https://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard?limit=200&_t=$ts",
@@ -203,13 +212,13 @@ class CornerScoreOverlayService : Service() {
             )
         }
     }
-
-    private fun candidateUrls(): List<String> {
+        private fun candidateUrls(): List<String> {
         val ts = System.currentTimeMillis()
         val list = mutableListOf<String>()
         if (currentApiUrl.isNotBlank()) {
+            val isCricApi = currentApiUrl.contains("api.cricapi.com", ignoreCase = true)
             val sep = if (currentApiUrl.contains("?")) "&" else "?"
-            list.add("${currentApiUrl}${sep}_t=$ts")
+            list.add(if (isCricApi) currentApiUrl else "${currentApiUrl}${sep}_t=$ts")
         }
         list.addAll(defaultEndpointsForSport(currentSportSlug))
         return list.distinct()
@@ -254,8 +263,53 @@ class CornerScoreOverlayService : Service() {
             renderOverlayText()
         }
     }
-        private fun extractScoreForMatch(rawJson: String, slug: String, targetId: String): String? {
+
+    private fun extractCricApiScore(root: JSONObject, targetId: String): String? {
+        val dataArr = root.optJSONArray("data") ?: return null
+        var fallbackLive: String? = null
+        for (i in 0 until dataArr.length()) {
+            val mObj = dataArr.optJSONObject(i) ?: continue
+            val mId = mObj.optString("id", "").trim()
+            val statusStr = mObj.optString("status", "").trim()
+            val started = mObj.optBoolean("matchStarted", false)
+            val ended = mObj.optBoolean("matchEnded", false)
+            val isLive = started && !ended
+
+            val scoreArr = mObj.optJSONArray("score")
+            val innParts = mutableListOf<String>()
+            if (scoreArr != null) {
+                for (s in 0 until scoreArr.length()) {
+                    val sObj = scoreArr.optJSONObject(s) ?: continue
+                    val r = sObj.opt("r")?.toString()?.trim().orEmpty()
+                    val w = sObj.opt("w")?.toString()?.trim().orEmpty()
+                    val o = sObj.opt("o")?.toString()?.trim().orEmpty()
+                    if (r.isNotEmpty() || w.isNotEmpty()) {
+                        val rw = if (w.isNotEmpty()) "$r/$w" else r
+                        innParts.add(if (o.isNotEmpty()) "$rw ($o)" else rw)
+                    }
+                }
+            }
+            val scoreSummary = if (innParts.isNotEmpty()) {
+                val tail = innParts.takeLast(2).joinToString(" • ")
+                if (statusStr.isNotEmpty() && isLive) "$tail • $statusStr" else tail
+            } else if (statusStr.isNotEmpty()) {
+                statusStr
+            } else {
+                continue
+            }
+
+            if (targetId.isNotBlank() && mId == targetId) return scoreSummary
+            if (isLive && fallbackLive == null) fallbackLive = scoreSummary
+        }
+        return fallbackLive
+    }
+
+    private fun extractScoreForMatch(rawJson: String, slug: String, targetId: String): String? {
         val root = JSONObject(rawJson.trim())
+        if (slug == "cricket" && root.has("data") && root.optJSONArray("data") != null) {
+            extractCricApiScore(root, targetId)?.let { return it }
+        }
+
         val events = root.optJSONArray("events") ?: root.optJSONArray("scores") ?: return null
         val comps = mutableListOf<Pair<String, JSONObject>>()
 
